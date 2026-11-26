@@ -326,8 +326,9 @@
   <div class="section">
     <div class="section-title">ISIN Database</div>
     <div class="section-desc">
-      Update ISIN numbers for all stocks in the database. This will fetch and populate
-      missing ISIN codes from Millistream. May take a minute or two.
+      Fetch missing ISIN codes from Millistream, one request per instrument. Only instruments
+      inside your update filter are asked. Delisted ones are skipped, and an instrument
+      Millistream has no ISIN for is not asked again for 30 days.
     </div>
     <button class="btn-full" id="btn-isin" onclick="updateISINs()" style="margin-top:10px;">Update ISINs for Old Stocks</button>
     <span id="isin-status" style="margin-left:10px;font-size:13px;"></span>
@@ -336,9 +337,10 @@
   <div class="section">
     <div class="section-title">Market List Database</div>
     <div class="section-desc">
-      Populate the market list (OMXS30, Large Cap, Mid Cap, Small Cap, First North, Spotlight)
-      for every stock. Required for the dashboard list tabs to show data.
-      Only fetches stocks with a missing list — safe to re-run.
+      Populate the market list (OMXS30, Large Cap, Mid Cap, Small Cap, First North, Spotlight).
+      Required for the dashboard list tabs to show data. One Millistream request per stock, and
+      only for equities inside your update filter that have no list yet. Delisted ones are
+      skipped, and a stock that is on no list is not asked again for 30 days. Safe to re-run.
     </div>
     <button class="btn-full" id="btn-lists" onclick="updateLists()" style="margin-top:10px;">Update Market Lists</button>
     <span id="lists-status" style="margin-left:10px;font-size:13px;"></span>
@@ -515,15 +517,33 @@
         .finally(() => { btn.disabled = false; });
     }
 
+    // Pages are read from disk on every request, but the server only picks up
+    // new code when it is restarted. On a server from before 0.30.2 these two
+    // buttons ask Millistream about every instrument that lacks the field, about
+    // 57,000 requests. Such a server does not send `scoped` in its job status,
+    // so check that before starting anything.
+    function lookupJobIsScoped(statusUrl, el, btn, label) {
+      return fetch(statusUrl).then(r => r.json()).then(d => {
+        if (d && d.scoped) return true;
+        el.textContent  = 'Restart the server first. It is still running the previous version, ' +
+                          'where this button asks about every instrument (about 57,000 requests).';
+        el.style.color  = 'var(--negative)';
+        btn.disabled    = false;
+        btn.textContent = label;
+        return false;
+      });
+    }
+
     function updateISINs() {
       const btn = document.getElementById('btn-isin');
       const el  = document.getElementById('isin-status');
       btn.disabled    = true;
       btn.textContent = 'Starting…';
       el.textContent  = '';
-      fetch('/update-isins', { method: 'POST' })
-        .then(r => r.json())
+      lookupJobIsScoped('/update-isins-status', el, btn, 'Update ISINs for Old Stocks')
+        .then(ok => ok ? fetch('/update-isins', { method: 'POST' }).then(r => r.json()) : null)
         .then(d => {
+          if (!d) return;
           if (d.error) {
             el.textContent  = 'Error: ' + d.error;
             el.style.color  = 'var(--negative)';
@@ -551,18 +571,17 @@
           el.textContent  = d.updated > 0 ? `${d.updated} updated so far` : '';
           el.style.color  = 'var(--text-subtle)';
           setTimeout(pollISINs, 800);
-        } else if (d.total > 0) {
+        } else {
+          // Also reached with total 0: nothing was worth asking. The button
+          // used to stay on "Updating…" forever in that case.
           btn.disabled    = false;
           btn.textContent = 'Update ISINs for Old Stocks';
           const mins    = Math.floor(d.elapsed_s / 60);
           const secs    = d.elapsed_s % 60;
           const timeStr = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
-          let msg = `${d.updated} updated`;
-          if (d.failed > 0) msg += `, ${d.failed} failure${d.failed !== 1 ? 's' : ''}`;
-          msg += ` — ${timeStr}`;
-          el.textContent = msg;
+          el.textContent = (d.message || `${d.updated} updated`) + ` (${timeStr})`;
           el.style.color = d.failed > 0 ? 'var(--warning)' : 'var(--positive)';
-          setTimeout(() => { el.textContent = ''; }, 12000);
+          setTimeout(() => { el.textContent = ''; }, 30000);
         }
       }).catch(() => setTimeout(pollISINs, 2000));
     }
@@ -753,9 +772,10 @@
       btn.disabled    = true;
       btn.textContent = 'Starting…';
       el.textContent  = '';
-      fetch('/update-lists', { method: 'POST' })
-        .then(r => r.json())
+      lookupJobIsScoped('/update-lists-status', el, btn, 'Update Market Lists')
+        .then(ok => ok ? fetch('/update-lists', { method: 'POST' }).then(r => r.json()) : null)
         .then(d => {
+          if (!d) return;
           if (d.error) {
             el.textContent  = 'Error: ' + d.error;
             el.style.color  = 'var(--negative)';
@@ -783,19 +803,17 @@
           el.textContent  = d.updated > 0 ? `${d.updated} assigned so far` : '';
           el.style.color  = 'var(--text-subtle)';
           setTimeout(pollLists, 800);
-        } else if (d.total > 0) {
+        } else {
+          // Also reached with total 0: nothing was worth asking. The button
+          // used to stay on "Updating…" forever in that case.
           btn.disabled    = false;
           btn.textContent = 'Update Market Lists';
           const mins    = Math.floor(d.elapsed_s / 60);
           const secs    = d.elapsed_s % 60;
           const timeStr = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
-          let msg = `${d.updated} assigned`;
-          if (d.skipped > 0) msg += `, ${d.skipped} already had list`;
-          if (d.failed  > 0) msg += `, ${d.failed} not found`;
-          msg += ` — ${timeStr}`;
-          el.textContent = msg;
+          el.textContent = (d.message || `${d.updated} assigned`) + ` (${timeStr})`;
           el.style.color = d.failed > 0 ? 'var(--warning)' : 'var(--positive)';
-          setTimeout(() => { el.textContent = ''; }, 12000);
+          setTimeout(() => { el.textContent = ''; }, 30000);
         }
       }).catch(() => setTimeout(pollLists, 2000));
     }

@@ -232,10 +232,24 @@ def fresh_pattern_fires(patterns_state, today):
 
     An empty published list is not a failure: Patterns scanned and nothing
     fired. That returns no candidates and no complaint.
+
+    Since x-6 the list includes names Patterns itself holds (tagged `held`).
+    Before that Patterns dropped a name from its scan the moment it bought
+    it, so the 2+-pattern fires Cross is built on had left the list by the
+    close and Cross could only see names Patterns had refused or sold.
     """
     fires = patterns_state.get("recent_pattern_fires")
     if fires is None:
         return {}, "patterns has not published recent_pattern_fires yet"
+    # Patterns held its own entries on its last scan today because the price
+    # files it detects on were behind (live_patterns.MAX_STALE_SHARE, pat-6).
+    # What it published then covers only the few names with a current file,
+    # so the pattern half is down for Cross too, and says why.
+    health = patterns_state.get("bar_health") or {}
+    health_ts = _parse_ts(health.get("ts"))
+    if health.get("held") and health_ts is not None and health_ts.date() == today:
+        return {}, ("patterns held its scan — "
+                    + (health.get("reason") or "price files behind"))
     fresh = {}
     seen_dates = set()
     for f in fires:
@@ -693,10 +707,17 @@ def main():
     else:
         closed_now = L.apply_exit_checks(state, today, now_local_ts, live, force_sells,
                                          engine="cross")
-        L.consume_force_sells(
-            {t["ticker"] for t in closed_now if t["reason"] == "MANUAL"},
-            path=FORCE_SELL_PATH,
-        )
+        # Wallet first, queue second, as live_signals does since 0.23.0. The rest of
+        # this run takes a while before its final save; if anything in it raised,
+        # the sells booked just now were lost while the "Sell now" requests they
+        # answered had already left the queue, and the atexit push still announced
+        # them. Saving here makes a booked sell permanent before anything else runs.
+        if closed_now:
+            save_state(state)
+        # reconcile, not consume: also drops (and names) a request whose
+        # position is already gone, see live_signals.reconcile_force_sells.
+        L.reconcile_force_sells(state, closed_now, force_sells,
+                                path=FORCE_SELL_PATH, engine="cross")
     if closed_now:
         out(f"\n--- CLOSED THIS RUN ({len(closed_now)}) ---")
         for t in closed_now:
@@ -756,7 +777,8 @@ def main():
             if stem in entered_stems:
                 new_skipped.append({"ticker": tk, "reason": f"duplicate stem '{stem}' entered this run"})
                 continue
-            liq = ec.liquidity_verdict(cand["insref"], entry_price, lq)
+            liq = ec.liquidity_verdict(cand["insref"], entry_price, lq,
+                                       session_complete=close_entry_pass)
             cap, liq_skip = ec.apply_liquidity_cap(liq, CAP_SIZE, POS_MIN)
             if liq_skip:
                 new_skipped.append({"ticker": tk, "reason": liq_skip})
@@ -769,7 +791,8 @@ def main():
             sl_price = round(entry_price * (1 + SL_PCT), 4)
             exit_by  = L.add_trading_days(today, MAX_HOLD_DAYS)
             primary_pattern = cand["patterns"][0] if cand["patterns"] else "?"
-            state["cash"] -= cost
+            fee = ec.courtage(cost)      # broker fee on the buy, see engine_common
+            state["cash"] -= cost + fee
             state["positions"][tk] = {
                 "insref":           cand["insref"],
                 "entry_price":      entry_price,
@@ -780,6 +803,7 @@ def main():
                 "sl":               sl_price,
                 "target_exit_date": exit_by.isoformat(),
                 "cost_sek":         cost,
+                "entry_fee_sek":    fee,
                 "signal_info": {
                     "entry_tag":      "cross",
                     "conviction":     "normal",

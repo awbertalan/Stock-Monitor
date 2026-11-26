@@ -80,25 +80,38 @@ def _record_capture(today_str, captured, skipped):
               f"{SKIPS_PATH} ({e})")
 
 
-def capture_eod_ohlc(today, tradable, fetch_quotes_parallel):
+def _has_bar(path, day_str):
+    """Does the bar file at `path` already hold a row for `day_str`?"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return any(r and r[0] == day_str for r in csv.reader(f))
+    except OSError:
+        return False
+
+
+def capture_eod_ohlc(today, tradable, fetch_quotes_parallel=None, skip_done=False):
     """Persist today's open/high/low/close/volume for every tradable ticker.
 
     Parameters:
       today                  — datetime.date for the bar
       tradable               — list of dicts with at least `name` and `insref`
                                (from live_signals.build_universe()'s primary)
-      fetch_quotes_parallel  — callable taking the same list, returning a
-                               {name: lq_dict} map with at least an `ok` flag.
-                               Lets the caller share its already-fetched quote
-                               cache rather than hitting the API twice — but
-                               we still need a second `infoScrapper.fetch_quote`
-                               per stock for the openprice/dayhighprice/
-                               daylowprice fields that the simplified `lq`
-                               dict doesn't carry.
+      fetch_quotes_parallel  — unused; accepted so an older caller still works.
+                               It used to be called here and its result thrown
+                               away: one full parallel quote sweep (~158
+                               requests every trading day) that added nothing,
+                               because the bar needs openprice / dayhighprice /
+                               daylowprice and those only come from the
+                               `infoScrapper.fetch_quote` per stock below.
 
-    Returns the number of stocks captured (skips stocks whose quote failed,
-    whose response lacked any of the OHLC fields, or whose existing history
-    could not be re-read — see LAST_CAPTURE_SKIPPED).
+      skip_done              — True on a retry: a stock whose file already has
+                               today's bar is counted and not requested again.
+
+    Returns the number of stocks that have today's bar on file after this
+    call. Every stock that does not is listed in LAST_CAPTURE_SKIPPED and the
+    sidecar with the reason: quote failed, a price field missing, existing
+    bars unreadable, or the write failed. The first two used to be dropped
+    silently, so a network blip left holes reported as a clean run.
     """
     os.makedirs(OHLC_DIR, exist_ok=True)
     today_str = today.isoformat()
@@ -110,14 +123,18 @@ def capture_eod_ohlc(today, tradable, fetch_quotes_parallel):
         return 0
     captured = 0
     skipped = []
-    # The simplified lq map only tells us whether the live endpoint is alive
-    # for each ticker. We still need a full fetch_quote per stock for the
-    # actual OHLC fields.
-    fetch_quotes_parallel(tradable)
+    # One fetch_quote per stock: the only source of the day's open, high and low.
     for t in tradable:
         insref = t["insref"]
+        path = os.path.join(OHLC_DIR, f"{insref}_OHLC.csv")
+        if skip_done and _has_bar(path, today_str):
+            captured += 1
+            continue
         raw = infoScrapper.fetch_quote(insref)
         if not isinstance(raw, dict) or "error" in raw:
+            why = raw.get("error") if isinstance(raw, dict) else "no reply"
+            skipped.append({"insref": insref, "name": t.get("name"),
+                            "error": f"quote failed: {why}"})
             continue
         try:
             o = float(raw["openprice"])
@@ -125,9 +142,10 @@ def capture_eod_ohlc(today, tradable, fetch_quotes_parallel):
             l = float(raw["daylowprice"])
             c = float(raw["lastprice"])
             v = float(raw.get("quantity") or 0)
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError) as e:
+            skipped.append({"insref": insref, "name": t.get("name"),
+                            "error": f"quote lacks a price field ({e.__class__.__name__}: {e})"})
             continue
-        path = os.path.join(OHLC_DIR, f"{insref}_OHLC.csv")
         rows = []
         if os.path.exists(path):
             try:
@@ -155,15 +173,15 @@ def capture_eod_ohlc(today, tradable, fetch_quotes_parallel):
             # timeout, laptop sleep) can no longer truncate the history.
             ec.write_rows_atomic(path, rows)
             captured += 1
-        except OSError:
-            pass
+        except OSError as e:
+            skipped.append({"insref": insref, "name": t.get("name"),
+                            "error": f"write failed: {e}"})
     # Written on every run, including the clean one: an empty list is what
     # clears a warning raised for a previous day.
     _record_capture(today_str, captured, skipped)
     if skipped:
         names = [sk.get("name") or sk["insref"] for sk in skipped]
-        print(f" OHLC capture: {len(skipped)} stock(s) left untouched because "
-              f"their existing bars could not be read: {names}")
+        print(f" OHLC capture: {len(skipped)} stock(s) without today's bar: {names}")
     return captured
 
 

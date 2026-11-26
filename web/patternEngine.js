@@ -199,11 +199,14 @@ window.PE = (() => {
       if (p1.bull && p0.bear && c0.open > c1.close && c0.close < c1.open && p0.body > p1.body)
         _emit(out, 'Bearish Engulfing', 'bearish', 0.63, i, candles);
 
-      if (p1.bear && p0.bull && _gapDown(c1, c0) && c0.close > p1.midpoint
+      // An opening gap (open below the prior close), as in live_patterns.py's
+      // pat_piercing. _gapDown needs the WHOLE candle below the prior low, which
+      // contradicts closing above the prior midpoint, so this could never fire.
+      if (p1.bear && p0.bull && c0.open < c1.close && c0.close > p1.midpoint
           && c0.close < Math.max(c1.open, c1.close))
         _emit(out, 'Piercing Line', 'bullish', 0.61, i, candles);
 
-      if (p1.bull && p0.bear && _gapUp(c1, c0) && c0.close < p1.midpoint
+      if (p1.bull && p0.bear && c0.open > c1.close && c0.close < p1.midpoint
           && c0.close > Math.min(c1.open, c1.close))
         _emit(out, 'Dark Cloud Cover', 'bearish', 0.61, i, candles);
 

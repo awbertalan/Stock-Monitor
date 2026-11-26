@@ -221,17 +221,21 @@
       try {
         const [pf, log, sellQueue] = await Promise.all([
           fetch('/live-cross-portfolio').then(r => r.json()),
-          fetch('/live-cross-log').then(r => r.json()),
+          fetch('/live-cross-log').then(r => r.json()).catch(() => null),   // a log failure must not hide the wallet
           fetch('/live-cross-force-sell').then(r => r.json()).catch(() => []),
           loadTiers(),
           loadSectors(),
           loadVersions(),
         ]);
         forceSellSet = new Set(Array.isArray(sellQueue) ? sellQueue : []);
+        applyCosts(pf);          // fees: break-even bar + the note under the tiles
+        renderEngineNotices(pf); // deferred Sell now, skipped exits, detector errors
         renderPortfolio(pf);
-        renderLog(log);
+        markRefresh(true, pf.last_run);
+        if (log) renderLog(log);
       } catch (e) {
         console.error('refresh failed', e);
+        markRefresh(false);
       }
     }
 
@@ -412,10 +416,11 @@
           const ret  = last / pos.entry_price - 1;
           const pat  = (pos.signal_info || {}).pattern || '?';
           const queued  = forceSellSet.has(tk);
-          const canSell = queued || ret >= SELL_MIN_RET;
+          const canSell = queued || unquotedMap(p).has(tk) || ret >= SELL_MIN_RET;
           const btnLabel = queued ? '✓ Sell queued' : 'Sell now';
           const btnTitle = queued
             ? 'Position is queued for sale on the next engine run — click to cancel'
+            : unquotedMap(p).has(tk) ? noQuoteSellTitle(unquotedMap(p).get(tk))
             : (ret >= SELL_MIN_RET
                  ? `Manually sell at market on next run (+${(ret*100).toFixed(2)}% unrealized)`
                  : `Sell button unlocks at +${(SELL_MIN_RET*100).toFixed(2)}% unrealized (currently ${ret>=0?'+':''}${(ret*100).toFixed(2)}%)`);

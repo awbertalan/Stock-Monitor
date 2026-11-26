@@ -416,17 +416,137 @@ def cooldown_status(recent_exits, ticker, today, cooldown_days, trading_days_fn)
     return None
 
 
+# ── Broker fee (added 2026-11-16) ────────────────────────────────────────────
+#
+# Until now the engines booked no trading cost at all: cash, pnl_sek, ret_pct,
+# the wallet return and the by-version tables were all before costs. On
+# Signals' record that hid most of the result: about 40 kr of fees per round
+# trip against an average gross gain of about 50 kr per trade.
+#
+# COURTAGE_RATE is the owner's real fee at LF: about 20 kr on a 45,000 kr order,
+# growing with the order size (confirmed by the owner 2026-11-15), charged on
+# the buy and again on the sell. No minimum fee was given, so none is applied.
+#
+# How it is booked:
+#   · Buy: the position stores entry_fee_sek and cash drops by cost + fee.
+#   · Sell (live_signals.apply_exit_checks): cash rises by proceeds - fee, and
+#     the trade's pnl_sek / ret_pct are AFTER both fees. fee_sek, gross_pnl_sek
+#     and gross_ret_pct keep the before-costs figures.
+#   · A position opened before this existed has no entry_fee_sek and is closed
+#     exactly as before, with no fee on either side, so a trade is booked
+#     after costs on both sides or on neither. For display those older trades
+#     get an ESTIMATED fee at read time (costs_view below); the stored record
+#     is not rewritten.
+COURTAGE_RATE = 20.0 / 45_000.0
+
+
+def courtage(order_value):
+    """Broker fee in SEK for one order worth `order_value` SEK."""
+    return round(abs(order_value) * COURTAGE_RATE, 2)
+
+
 def position_size(cash, price, target, cap, floor):
     """Whole-share sizing: ``min(target, cash, cap) // price``. Returns
     (shares, cost), or (0, 0.0) when the rounded position is unaffordable or
     below ``floor`` SEK — the caller decides what to do with the (0, 0.0) case
-    (its skip message / order-drop differs per engine)."""
+    (its skip message / order-drop differs per engine).
+
+    `cost` is the order value (shares x price). The order also has to pay
+    its own broker fee out of the same cash, so when cash is what limits
+    the size, shares are trimmed until cost + courtage(cost) fits."""
     size = min(target, cash, cap)
     shares = int(size // price)
+    while shares > 0 and shares * price + courtage(shares * price) > cash:
+        shares -= 1
     cost = shares * price
     if shares <= 0 or cost < floor:
         return 0, 0.0
     return shares, cost
+
+
+def costs_view(state):
+    """A copy of a wallet for DISPLAY, with every figure after broker fees.
+
+    Trades booked under the cost model already are (they carry fee_sek).
+    Trades closed before it have no fee in the record; the owner chose to
+    see them after costs without rewriting the record (2026-11-15), so each
+    gets here, on a copy:
+
+        fee_sek         courtage(buy value) + courtage(sell value)
+        fee_estimated   True
+        gross_pnl_sek   the stored pnl_sek
+        gross_ret_pct   the stored ret_pct
+        pnl_sek         stored pnl_sek - fee_sek
+        ret_pct         stored ret_pct - fee_sek / buy value
+
+    `cash` is lowered by the same estimated fees (plus the buy fee an open
+    position from before the model would have paid), so equity, the wallet
+    return and the sum of the trades still agree with each other. The
+    engine's real cash is kept in costs['cash_booked'].
+
+    Never write the result back to a wallet file. `state` itself is not
+    modified."""
+    out = dict(state)
+    booked = 0.0
+    est_closed = 0.0
+    est_open = 0.0
+    n_closed = 0
+    n_open = 0
+    trades = []
+    for t in state.get("closed_trades") or []:
+        if not isinstance(t, dict):
+            trades.append(t)
+            continue
+        if "fee_sek" in t:
+            booked += float(t.get("fee_sek") or 0.0)
+            trades.append(t)
+            continue
+        try:
+            shares = float(t["shares"])
+            buy    = shares * float(t["entry_price"])
+            sell   = shares * float(t["exit_price"])
+            gross  = float(t.get("pnl_sek") or 0.0)
+            gret   = float(t.get("ret_pct") or 0.0)
+        except (KeyError, TypeError, ValueError):
+            trades.append(t)          # not a trade we can price; show as stored
+            continue
+        fee = round(courtage(buy) + courtage(sell), 2)
+        v = dict(t)
+        v["fee_sek"]       = fee
+        v["fee_estimated"] = True
+        v["gross_pnl_sek"] = gross
+        v["gross_ret_pct"] = gret
+        v["pnl_sek"]       = gross - fee
+        v["ret_pct"]       = gret - fee / buy if buy > 0 else gret
+        trades.append(v)
+        est_closed += fee
+        n_closed += 1
+    out["closed_trades"] = trades
+    positions = state.get("positions") or {}
+    for pos in (positions.values() if isinstance(positions, dict) else ()):
+        if not isinstance(pos, dict):
+            continue
+        if "entry_fee_sek" in pos:
+            booked += float(pos.get("entry_fee_sek") or 0.0)
+            continue
+        try:
+            est_open += courtage(float(pos["shares"]) * float(pos["entry_price"]))
+            n_open += 1
+        except (KeyError, TypeError, ValueError):
+            pass
+    estimated = round(est_closed + est_open, 2)
+    cash = state.get("cash")
+    if isinstance(cash, (int, float)) and not isinstance(cash, bool):
+        out["cash"] = cash - estimated
+    out["costs"] = {
+        "rate":             COURTAGE_RATE,
+        "booked_sek":       round(booked, 2),
+        "estimated_sek":    estimated,
+        "estimated_trades": n_closed,
+        "estimated_open":   n_open,
+        "cash_booked":      cash,
+    }
+    return out
 
 
 # ── Liquidity gate (added 2026-08-24) ────────────────────────────────────────
@@ -495,7 +615,8 @@ def median_daily_volume(insref, lookback_days=LIQ_LOOKBACK_DAYS,
 def liquidity_verdict(insref, price, live_quote=None,
                       max_participation=MAX_PARTICIPATION,
                       lookback_days=LIQ_LOOKBACK_DAYS,
-                      min_bars=LIQ_MIN_BARS, ohlc_dir=None):
+                      min_bars=LIQ_MIN_BARS, ohlc_dir=None,
+                      session_complete=False):
     """How large a position this name can absorb, in SEK.
 
     Returns ``{"cap_sek", "basis", "volume", "note"}``:
@@ -508,8 +629,13 @@ def liquidity_verdict(insref, price, live_quote=None,
         that rather than `max_participation`, because intraday volume is a
         partial day — at 09:30 five percent of it would reject the whole
         universe. "You may not buy more shares than have traded all session" is
-        a weaker claim but a true one at any hour, and it still stops the
-        Electrolux A case (2,380 shares against 4,460 for the full day).
+        a weaker claim but a true one at any hour.
+        With ``session_complete=True`` (the after-close buys of Signals,
+        Cross and Breakout, owner decision 2026-11-16) the day's volume is
+        final and the normal `max_participation` applies to it instead.
+        Breakout is the engine this matters for: 32 of its 150 names had
+        no captured volume history on 2026-11-16, while every large cap
+        the other engines trade had.
       * ``basis='none'``     — no volume data at all. ``cap_sek`` is None and the
         caller must **not** block: the 240-name watchlist has no captured
         history yet, so treating absence as illiquidity would silently halt half
@@ -532,9 +658,12 @@ def liquidity_verdict(insref, price, live_quote=None,
         except (TypeError, ValueError):
             today_vol = None
     if today_vol:
-        cap = today_vol * price
+        share = max_participation if session_complete else 1.0
+        cap = today_vol * share * price
         return {"cap_sek": cap, "basis": "intraday", "volume": today_vol,
-                "note": f"{today_vol:,.0f} sh traded today = {cap / 1000:,.0f}k"}
+                "note": (f"{today_vol:,.0f} sh traded today, {share * 100:.0f}% cap = "
+                         f"{cap / 1000:,.0f}k" if session_complete else
+                         f"{today_vol:,.0f} sh traded today = {cap / 1000:,.0f}k")}
 
     return {"cap_sek": None, "basis": "none", "volume": None,
             "note": "no volume history"}

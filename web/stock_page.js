@@ -149,7 +149,18 @@ async function loadData() {
       const sec = parseInt(s.refresh_interval_s, 10);
       intervalMs = isNaN(sec) ? 30000 : sec * 1000;
     } catch { /* keep default */ }
-    if (intervalMs > 0) setInterval(refreshData, intervalMs);
+    if (intervalMs > 0) {
+      // No auto refresh sooner than one interval after the last one, whoever
+      // started it: a tick, Refresh Now, or the catch-up below. The 0.9 only
+      // absorbs timer jitter, so consecutive ticks are never skipped.
+      setInterval(() => {
+        if (Date.now() - _lastRefreshAt >= intervalMs * 0.9) refreshData({ auto: true });
+      }, intervalMs);
+      // A hidden tab skips its ticks. Catch up once when it is shown again.
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && Date.now() - _lastRefreshAt >= intervalMs) refreshData({ auto: true });
+      });
+    }
   } else {
     document.getElementById('change').textContent = 'Failed to load data.';
   }
@@ -984,20 +995,50 @@ function toggleVolume() {
 
 // ── Refresh ───────────────────────────────────────────────────────────────────
 
-async function refreshData() {
+let _refreshBusy   = false;   // one refresh at a time: a tick must not stack on a slow one
+let _lastRefreshAt = 0;       // ms; keeps auto refreshes at least one interval apart
+let _lastUpdated   = '';      // clock time of the last refresh that fetched new data
+
+// opts.auto is set by the timer and by the tab-visible catch-up. An auto refresh
+// is skipped while the tab is hidden, and the server skips it while the market
+// is closed, so a stock page left open no longer costs one Millistream request
+// every interval around the clock. The Refresh Now button always fetches.
+async function refreshData(opts) {
+  const auto = !!(opts && opts.auto);
+  if (auto && document.hidden) return;
+  if (_refreshBusy) return;
+  _refreshBusy   = true;
+  _lastRefreshAt = Date.now();
+
   const btn    = document.getElementById('btn-refresh');
   const status = document.getElementById('refresh-status');
   if (btn) { btn.textContent = 'Updating…'; btn.disabled = true; }
 
-  const relPath = STOCK.csv7d.split('/').slice(0, -1).join('/');
+  // The dataset this refresh is for. If the user switches source or range while
+  // it is in flight, its rows must not overwrite what they are now looking at.
+  const csvPath = currentCsvPath;
+  const seq     = _rangeSeq;
   try {
-    await fetch('/refresh', {
+    const relPath = STOCK.csv7d.split('/').slice(0, -1).join('/');
+    const r = await fetch('/refresh', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: 'path=' + encodeURIComponent(relPath)
+      body: 'path=' + encodeURIComponent(relPath) + '&wait=1' + (auto ? '&auto=1' : '')
     });
-    const res  = await fetch('/csv?path=' + encodeURIComponent(currentCsvPath));
+    // wait=1: the server answers once the CSVs are written, so the read below
+    // sees this refresh's rows. It used to answer at once and the read got the
+    // old file. `refreshed` only comes from a server that waited; a server not
+    // yet restarted sends neither field and the page behaves as it always did.
+    let info = null;
+    try { info = await r.json(); } catch { /* no body: nothing to report */ }
+    const skipped = info && info.skipped;
+    const failed  = !r.ok || !!(info && (info.refreshed === false || info.error));
+    if (csvPath !== currentCsvPath || seq !== _rangeSeq) return;
+    // Read the file even when nothing was fetched. The sweep or Update All may
+    // have written new rows, and this read costs no Millistream request.
+    const res  = await fetch('/csv?path=' + encodeURIComponent(csvPath));
     const data = await res.json();
+    if (csvPath !== currentCsvPath || seq !== _rangeSeq) return;
     if (Array.isArray(data) && data.length) {
       const atEnd = viewEnd >= allData.length - 1;
       allData   = data;
@@ -1012,11 +1053,19 @@ async function refreshData() {
       redraw();
       checkAlert(data[data.length - 1][1]);
       if (status) {
-        const t = new Date();
-        status.textContent = `Updated ${t.toLocaleTimeString('en', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+        const t = new Date().toLocaleTimeString('en', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        if (failed) {
+          status.textContent = `Refresh failed at ${t}. Showing saved data.`;
+        } else if (skipped) {
+          status.textContent = (_lastUpdated ? `Updated ${_lastUpdated}. ` : '') + `Auto-refresh paused: ${skipped}.`;
+        } else {
+          _lastUpdated = t;
+          status.textContent = `Updated ${t}`;
+        }
       }
     }
   } catch { /* ignore */ } finally {
+    _refreshBusy = false;
     if (btn) { btn.textContent = 'Refresh Now'; btn.disabled = false; }
   }
 }
@@ -1329,7 +1378,18 @@ async function loadTrades() {
 // ── Order Book ────────────────────────────────────────────────────────────────
 
 async function loadOrderBook() {
-  const STATE_LABELS = { 0: 'Open', 1: 'Pre-open', 2: 'Closed', 3: 'Halted' };
+  // Millistream TRADESTATE (MDF field 126). The old map {0:'Open', 1:'Pre-open',
+  // 2:'Closed', 3:'Halted'} was invented: a closed market read 'Open' and normal
+  // trading (5) read blank.
+  const STATE_LABELS = {
+    0: 'Closed', 1: 'Pre-market', 2: 'Pre-open', 3: 'Opening auction', 4: 'Uncrossing',
+    5: 'Trading', 6: 'Post-market', 7: 'Suspended', 8: 'Halted', 9: 'Delisted',
+    10: 'Fixed-price trading', 11: 'Closing auction', 12: 'Intraday auction',
+    13: 'Volatility auction', 14: 'Closing price cross', 15: 'Opening auction (extended)',
+    16: 'Closing auction (extended)', 17: 'Trading pause', 18: 'Trading pause',
+    19: 'Pre-market', 20: 'After-market', 21: 'Price collar reached',
+    22: 'Post-market cross', 23: 'Post close', 24: 'Retail auction', 25: 'Retail auction',
+  };
   try {
     const d = await fetch('/orderbook?insref=' + encodeURIComponent(STOCK.insref)).then(r => r.json());
     if (d.error) return;
@@ -1340,7 +1400,7 @@ async function loadOrderBook() {
 
     const stateEl = document.getElementById('ob-state');
     if (stateEl && d.tradestate != null) {
-      stateEl.textContent = STATE_LABELS[d.tradestate] ?? '';
+      stateEl.textContent = STATE_LABELS[d.tradestate] ?? `State ${d.tradestate}`;
     }
 
     // Each level on its own line: price  ×  qty
@@ -1543,6 +1603,20 @@ function runPatternDetection() {
 
   const bucketMs = _patternTfMs !== null ? _patternTfMs : chooseBucketMs(slice);
   const candles  = aggregateOHLC(slice, bucketMs);
+
+  // A bucket no wider than the spacing of the data (daily buckets on the daily
+  // file, 1 min on minute data) holds one price, so open = high = low = close
+  // and every candle reads as a Doji. Don't scan those.
+  const flat = candles.filter(c => c.high === c.low).length;
+  if (candles.length >= 3 && flat > candles.length / 2) {
+    _patternResults = [];
+    const el = document.getElementById('pattern-results');
+    if (el) el.innerHTML = '<div style="color:#999; font-size:13px; padding:8px 0;">'
+      + 'Most candles in this view are a single price (no open, high or low of their own), '
+      + 'so candlestick patterns cannot be read from them. Pick a wider timeframe.</div>';
+    redraw();
+    return;
+  }
 
   if (candles.length < 3) {
     _patternResults = [];

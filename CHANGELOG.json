@@ -1,12 +1,12 @@
 {
   "schema": 1,
   "_readme": "Project changelog + version ledger. `app_version` bumps on every Claude-assisted change; `strategy_versions` bump ONLY when an engine's tradeable parameters, gates or detectors change. lib/version.py is the read API; the engines stamp these onto every position, so a trade can always be traced back to the code that opened it. Entries are newest-first. Entries with source='reconstructed' were rebuilt from session notes on 2026-08-21 (before the ledger existed) and their exact dates are best-effort; source='live' entries were written at the time of the change.",
-  "app_version": "0.30.0",
+  "app_version": "0.36.0",
   "strategy_versions": {
-    "signals": "sig-12",
-    "patterns": "pat-5",
-    "cross": "x-5",
-    "breakout": "brk-1"
+    "signals": "sig-13",
+    "patterns": "pat-7",
+    "cross": "x-6",
+    "breakout": "brk-2"
   },
   "engines": {
     "signals": {
@@ -115,6 +115,13 @@
         "app_version": "0.24.0",
         "params": "TP +3.0% / SL -1.0% / 7d hold, DoD <= -2%, no-Friday, not-at-5d-high, close-confirmed entry bounded to close+60min",
         "note": "Bounds WHEN the close-confirmed entry pass may fire. Filling at the official close is justified in sig-9 as 'the real-world equivalent of a closing-auction order' — an order that must be submitted by ~17:25. But close_confirmed_entry_ready() had no upper bound: it required only after-the-close, feed-settled, trading-day and not-already-scanned. Observed fire times across the 29 close-confirmed entries were 17:45, 18:01, 18:04, 18:05 and, on 2026-09-03, 19:57 — five entries booked at the 17:30 close price two and a half hours after it, by which point the US session had been open ~3.5h and any post-close Nordic news had landed. That is information no auction order could have had, i.e. lookahead beyond what the sig-9 measurement covered. Past the cutoff the day is now SKIPPED, not entered late. Expressed as ENTRY_WINDOW_MINUTES = 60 minutes AFTER THE CLOSE rather than a wall-clock 18:30: on a 13:00 half-day an absolute 18:30 would have permitted a decision 5.5h after the close, the exact thing the bound exists to prevent. On an ordinary session close+60 == 18:30, identical to EOD_WINDOW_END. An unbounded pass was originally deliberate — a fixed window produced zero entries on 2026-08-31 when the Mac slept 16:12-18:04 — but that reasoning is obsolete: `pmset -g sched` shows `wakepoweron at 5:48PM weekdays only` and the plist carries a 17:50 Mon-Fri StartCalendarInterval alongside StartInterval 180, so the window is reached unattended. The feed runs ~16 min behind (state's own data_lag: 963s against a probe trade at 17:29:48), so the close is not visible until ~17:46 and the usable runway is ~45 min at a 3-minute cadence, i.e. ~14 attempts. NOT a fix for a bug: entering after the close is the sig-9 design and is worth ~45% of per-trade edge over intraday entry (close+close +0.372%/trade vs intraday +0.202%, n=2,346 vs 4,352). The owner's 'nothing after 17:15' cannot be combined with it at all — at 17:15 wall clock the feed only shows ~16:59 prices, so buying pre-close and buying at the confirmed close are mutually exclusive."
+      },
+      {
+        "version": "sig-13",
+        "from": "2026-11-15",
+        "app_version": "0.32.0",
+        "params": "TP +3.0% / SL -1.0% / 7d hold, DoD <= -2%, no-Friday, not-at-5d-high, close-confirmed entry bounded to close+60min",
+        "note": "Audit fix, accounting only. A stop the stock opened at or below (position carried in from an earlier day) is booked at the lower of that open and the price seen, with the 4% bad-tick floor measured from the open instead of from the stop. Under sig-12 a gap deeper than 4% was booked above anything that had traded: BioArctic B 2026-11-03, 294.81 against a 286.60 open, about 1,850 SEK too kind. Stop-outs are stamped with sl_fill. No TP/SL level, entry rule or hold-period change, and which positions stop out is unchanged. From app 0.32.2 (2026-11-16, before the first sig-13 trade): the open is used for a gapped stop only when the feed is known to be on today's session and the open is not more than 20% under the price seen; otherwise the stop-out books as under sig-12. From app 0.33.0 (2026-11-16): broker fees of about 0.044% per order are booked on every buy and sell, and earlier trades are shown with an estimated fee. From app 0.33.1 (2026-11-16, before the first sig-13 entry): a candidate whose quote request failed is skipped instead of filled at the close saved in its price file. From app 0.34.0 (2026-11-16, before the first sig-13 entry): after-close buys of a stock without volume history are capped at 5% of the day's final volume; a holding without a quote for 3 sessions can be sold by hand at its last real price, unmanaged."
       }
     ],
     "patterns": [
@@ -152,6 +159,20 @@
         "app_version": "0.22.0",
         "params": "TP +2.0% / SL -2.0% / 7d hold, 5 entry-eligible patterns",
         "note": "Audit batch 1. Detector exceptions are recorded and surfaced instead of swallowed per-stock. A non-positive live quote is tagged stale, so it can no longer book a phantom stop-loss. An unreadable history CSV now disqualifies the name rather than silently skipping the -15% crash guard. No TP/SL/hold or detector-logic change."
+      },
+      {
+        "version": "pat-6",
+        "from": "2026-11-15",
+        "app_version": "0.31.0",
+        "params": "TP +2.0% / SL -2.0% / 7d hold, 5 entry-eligible patterns, detected only on the finished previous-session candle",
+        "note": "Audit fixes. A name is scanned only when its 7-day price file was written after the previous session had fully printed (close + 20 min) and its newest completed bar is that session's; more than 25% of names behind holds the run's entries with the reason shown. 4 of the 45 pat-4/pat-5 entries were bought on a candle that did not match the finished one. Downtrend test now measures its full window in a short week. Held names are scanned and published for Cross. No TP/SL/hold, sizing or pattern-definition change. From app 0.32.0 (same day, before any pat-6 trade): a stop the stock opens below is booked at that open or lower instead of at most 4% under the stop (see sig-13). From app 0.32.2 (2026-11-16, before the first pat-6 trade): entries are also held when fewer than half the scanned names have a print from the last 10 minutes of the previous session, or when more than a quarter of the price files are current but lack that session; and the gapped-stop rule checks the open it uses (see sig-13). From app 0.33.0 (2026-11-16, after the first two pat-6 buys of that morning): broker fees of about 0.044% per order are booked on every buy and sell, and earlier trades are shown with an estimated fee. From app 0.34.0 (2026-11-16): a holding without a quote for 3 sessions can be sold by hand at its last real price, unmanaged. Patterns' in-session liquidity rule is unchanged."
+      },
+      {
+        "version": "pat-7",
+        "from": "2026-11-19",
+        "app_version": "0.35.0",
+        "params": "TP +2.0% / SL -2.0% / 7d hold, 2+ of 5 entry-eligible patterns on the finished previous-session candle, no earnings report or dividend ex-date from the entry day through the exit-by date",
+        "note": "Event filter narrowed from +-7 calendar days around today to the position's own holding period (owner-approved 2026-11-19). Replay of this engine's own detectors on candles rebuilt from the minute archive, entries 2026-05-22..11-19, 2+ gate, live exits, every fire at 70k: 121 trades at +0.30% gross / +0.21% net a trade (+0.27% and +0.32% gross in the two halves) against 117 at +0.11% / +0.03% under the old window. Eligible fires outside any event window returned -0.03% a trade (n=650); after a report +0.36% (n=85), after an ex-date +0.96% (n=30). The difference rests on about 20 trades. No TP/SL/hold, pattern, 2+ gate, Hammer, sizing or exit change."
       }
     ],
     "cross": [
@@ -189,6 +210,13 @@
         "app_version": "0.22.0",
         "params": "TP +3.0% / SL -1.0% / 7d hold, signal AND same-day 2+ pattern confluence",
         "note": "Audit batch 1. Pattern half now hard-gated to fires stamped today (the 30h window let the previous session's list pass as confluence); a down pattern half closes the gate and does not consume the day. Cash floor no longer latched pre-exit. Pre-open ticks defer the exit pass instead of booking calendar TIMEOUTs at the prior close. No TP/SL/hold change."
+      },
+      {
+        "version": "x-6",
+        "from": "2026-11-15",
+        "app_version": "0.31.0",
+        "params": "TP +3.0% / SL -1.0% / 7d hold, signal AND same-day 2+ pattern confluence (names the Patterns wallet holds included)",
+        "note": "Audit fix. Patterns dropped a name from its published fires the moment it bought it, so the 2+-pattern fires Cross is built on had left the list by the close; x-4 and x-5 could only see names Patterns had refused or sold (one trade). The pattern half now includes held names, and is reported down when Patterns held its scan because the price files were behind. No TP/SL/hold change. From app 0.32.0 (same day, before any x-6 trade): a stop the stock opens below is booked at that open or lower instead of at most 4% under the stop (see sig-13). From app 0.32.2 (2026-11-16, before the first x-6 trade): the two new Patterns holds reach Cross through the same bar_health reason, and the gapped-stop rule checks the open it uses (see sig-13). From app 0.33.0 (2026-11-16): broker fees of about 0.044% per order are booked on every buy and sell, and earlier trades are shown with an estimated fee. From app 0.34.0 (2026-11-16, before the first x-6 entry): after-close buys of a stock without volume history are capped at 5% of the day's final volume; a holding without a quote for 3 sessions can be sold by hand at its last real price, unmanaged."
       }
     ],
     "breakout": [
@@ -197,11 +225,441 @@
         "from": "2026-10-26",
         "app_version": "0.26.0",
         "params": "TP +10.0% / SL -15.0% / 60-session hold; TP live only from session 20 (already above it then = sold at market); entry = fresh 52-week closing high (none in the prior 20 sessions) among the top 150 Equity/SEK names by 60-session median turnover, 12-1 momentum priority, 20 equal slots",
-        "note": "Engine launched. Long-hold momentum arm on a separate 1M SEK wallet, auto-entry at the confirmed close, exempt from the cross-wallet dedupe in both directions. Backtest 2003-2026 (survivors-only, price-only closes, intraday-equivalent fills): ~13.9% CAGR vs 8.7% for OMXS PI, max DD ~-19% vs -59% — but it beat the index in only 12 of 24 years and lagged it every year 2023-2026. Judge it against the index tile, not against zero. From app 0.26.1 (same day, before any position existed): exits wait until the feed shows today's session, and the benchmark base is an official close read from the live index quote."
+        "note": "Engine launched. Long-hold momentum arm on a separate 1M SEK wallet, auto-entry at the confirmed close, exempt from the cross-wallet dedupe in both directions. Backtest 2003-2026 (survivors-only, price-only closes, intraday-equivalent fills): ~13.9% CAGR vs 8.7% for OMXS PI, max DD ~-19% vs -59% — but it beat the index in only 12 of 24 years and lagged it every year 2023-2026. Judge it against the index tile, not against zero. From app 0.26.1 (same day, before any position existed): exits wait until the feed shows today's session, and the benchmark base is an official close read from the live index quote. From app 0.32.0 (2026-11-15, before any Breakout position had closed): a stop the stock opens below is booked at that open or lower instead of at most 4% under the stop (see sig-13). From app 0.32.2 (2026-11-16): the gapped-stop rule checks the open it uses (see sig-13). From app 0.33.0 (2026-11-16): broker fees of about 0.044% per order are booked on every buy and sell; the 18 positions opened before that close without a booked fee and are shown with an estimated one. From app 0.34.0 (2026-11-16): buys of a stock without volume history are capped at 5% of the day's final volume (none of the 18 positions then open would have been sized differently); a holding without a quote for 3 sessions can be sold by hand at its last real price, unmanaged."
+      },
+      {
+        "version": "brk-2",
+        "from": "2026-11-25",
+        "app_version": "0.36.0",
+        "params": "As brk-1, with 40 equal slots instead of 20: TP +10.0% / SL -15.0% / 60-session hold; TP live only from session 20; entry = fresh 52-week closing high among the top 150 Equity/SEK names by 60-session median turnover, 12-1 momentum priority",
+        "note": "Owner decision 2026-11-25, the same day the wallet was topped up 1M -> 2M. At 20 slots the new money had nowhere to go: 19 of 20 slots were held, and each new fill would have targeted ~100k (equity / 20) instead of ~50k. At 40 slots a fill stays ~50k (2M / 40) and 21 slots are free. The backtest used 20 slots, so 40 is untested. On days with more triggers than free slots, names further down the momentum ranking now get bought; on quieter days nothing changes. The 19 positions open at the change keep their brk-1 stamp and their size."
       }
     ]
   },
   "entries": [
+    {
+      "version": "0.36.0",
+      "date": "2026-11-25",
+      "source": "live",
+      "title": "Live Breakout runs 40 slots instead of 20 after its 1M top-up (brk-2)",
+      "summary": "Owner decision. Earlier the same day the Breakout wallet was topped up from 1M to 2M with scripts/deposit.py (cash 45.7k -> 1,045.7k, contributed 1M -> 2M, deposit id breakout-2026-11-25-1M; it survived the next engine tick). Breakout sizes each fill at equity / SLOTS and held 19 of its 20 slots, so most of the new cash could not be used: one more position at most, at ~100k instead of ~50k, and the 5%-of-volume liquidity cap would have blocked more names at that size. SLOTS goes from 20 to 40. A fill stays ~50k (2M / 40, skipped below 25k) and 21 slots are free from the next close-confirmed pass. The backtest behind brk-1 used 20 slots, so 40 is untested. On days with more triggers than free slots, names further down the 12-1 momentum ranking get bought; on other days nothing changes. Entry rule, exits, TP/SL/hold, universe, liquidity cap and stem dedupe are unchanged, and so are the 19 open positions.",
+      "files": [
+        "live_breakout.py",
+        "web/live_breakout.html",
+        "web/help.html",
+        "CHANGELOG.json"
+      ],
+      "strategy_bumps": [
+        {
+          "engine": "breakout",
+          "from": "brk-1",
+          "to": "brk-2",
+          "reason": "SLOTS 20 -> 40 after the wallet went 1M -> 2M, keeping a fill at ~50k"
+        }
+      ],
+      "changes": [
+        "live_breakout.py: SLOTS 20 -> 40 (header docstring and constant comment updated). save_state() writes state['slots'] = SLOTS on every save, and the watchlist dict carries 'slots', so the page reads the count instead of hardcoding it.",
+        "web/live_breakout.html: subtitle '20 equal slots · separate 1M wallet' -> '40 equal slots · separate wallet'. The Open tile reads p.slots and the watchlist line reads w.slots. A watchlist built before this change has no 'slots' field and falls back to 20, which was correct when it was built.",
+        "web/help.html: Live Breakout section says 1M topped up to 2M on 2026-11-25, and 40 slots at ~50k a fill, with brk-1 / the backtest having used 20."
+      ],
+      "notes": "Wallet state was not edited by this change; the deposit was its own step via scripts/deposit.py. Positions opened from now on are stamped brk-2."
+    },
+    {
+      "version": "0.35.0",
+      "date": "2026-11-19",
+      "source": "live",
+      "title": "Live Patterns skips a buy only when a report or dividend ex-date falls inside the holding period, not when one has just passed (pat-7)",
+      "summary": "Owner-approved after a replay of the engine's own detectors. Until now Live Patterns skipped any fire with an earnings report or a dividend ex-date within 7 calendar days either side of today. The replay runs the engine's exact detection on daily candles rebuilt from the minute archive for the 158 large caps, May to November 2026. It reproduces the 8 fires the engine published on 2026-11-19 exactly, and 45 of the 49 live pat-4 to pat-6 entries; the other 4 are the wrong-candle entries fixed in pat-6. It showed that the pattern edge sits almost entirely next to events. Eligible fires outside any event window returned -0.03% a trade (n=650), against +0.36% in the week after a report and +0.96% in the week after an ex-date. The old window blocked exactly those post-event fires, while letting through events 8 to 11 days out that still fall inside the 7-session hold, and those trades lost. The rule is now: skip an entry only when a report or ex-date falls between the entry day and the exit-by date the position would be given, both included. Over entries 2026-05-22 to 11-19 (2+ gate, live exits, every fire at 70k) that gives 121 trades at +0.30% gross / +0.21% net a trade, +0.27% and +0.32% in the two halves of the period, against 117 at +0.11% / +0.03% under the old window. The difference rests on about 20 trades: 12 post-event fires that averaged +1.38%, and 8 in-hold events that averaged -0.74%. Live Signals and Live Cross keep the +-7-day window. Nothing else in Patterns changes: TP/SL/hold, the 2+ pattern gate, Hammer detect-only, sizing and exits.",
+      "files": [
+        "lib/calendar_cache.py",
+        "live_patterns.py",
+        "web/live_patterns.html",
+        "CHANGELOG.json"
+      ],
+      "strategy_bumps": [
+        {
+          "engine": "patterns",
+          "from": "pat-6",
+          "to": "pat-7",
+          "reason": "Event filter narrowed to the holding period: a report or ex-date that has already passed no longer blocks an entry, one later in the 7-session hold now does"
+        }
+      ],
+      "changes": [
+        "lib/calendar_cache.py: new has_event_between(insref, start, end, cache) -> (blocked, reason), true when a cached report or ex-date lies in [start, end]. Same reason format as has_nearby_event, with the distance counted from start; a report without a period reads 'report 2026-11-19 (today)' rather than 'report report ...'. Fails open on a missing, empty or malformed cache entry. has_nearby_event and WINDOW_DAYS are unchanged, and so is every other function in the module.",
+        "live_patterns.py: new event_during_hold(insref, today, events_cache) = has_event_between(insref, today, L.add_trading_days(today, MAX_HOLD_DAYS)), the same exit-by date the position is given. The entry loop calls it instead of has_nearby_event, and the skip reason reads 'event during the hold: ...' instead of 'event window: ...'. The module docstring lists the rule.",
+        "web/live_patterns.html: the subtitle now lists the 2+ of 5 patterns rule (Hammer detect-only) and 'no earnings report or dividend ex-date during the hold'. It used to say '6 bullish patterns'."
+      ],
+      "notes": [
+        "Built and tested on scratch copies, then swapped in while holding state/.engines.lock, library first, so no engine run could load the new engine against the old calendar module (live_signals imports calendar_cache at start and live_patterns only after Signals has finished). The originals are in state/backups/manual/pre-pat7.*.bak.",
+        "72 checks. Every other calendar_cache function is byte-identical. has_event_between edge cases: window ends, the entry day, malformed cache entries, datetime bounds. event_during_hold blocks an event on the exit-by date but not the day after, nor the day before entry, across Christmas, Easter and a half-day. The engine rule equals the research rule on all 149 replay fires and reproduces n=121 / +0.295%. Two full live_patterns.main() runs (old and new engine, all writes in a temp dir, network and notifications stubbed) on five crafted fires: the old engine skipped a report 3 days back and bought into one 8 days out; the new one did the reverse, with the same exit-by date, and all five fires still published for Cross.",
+        "Evidence limits: 6.4 months of minute data, and the difference rests on about 20 trades, so this is a principled change with supporting data, not a proven edge. The reasoning: holding through an event is what carries the risk (an opening gap on a report; prices are not dividend-adjusted, so the ex-date drop reads as a loss and can trip the stop), while buying after one carries neither.",
+        "The open position Alimak Group (pat-6, bought 2026-11-19) is unaffected: exits are unchanged, and trades keep the version that opened them."
+      ]
+    },
+    {
+      "version": "0.34.2",
+      "date": "2026-11-16",
+      "source": "live",
+      "title": "Web fixes: the live pages show what the engine could not do and how fresh they are, the stock page shows the real trading state, and two candlestick patterns can fire at last",
+      "summary": "The last four medium findings of the 2026-11-15 audit, all in the web pages (a fifth, the stock page showing the previous refresh, was fixed in 0.30.2). (1) The engines save a reason when a 'Sell now' is waiting for a price, when they skipped the exit check, and when a pattern detector fails, but no page showed any of it: a deferred 'Sell now' simply read 'Sell queued' indefinitely. The four engine pages now show these above the tiles, as a warning when something needs attention and as a quiet line for the routine morning wait. (2) A page whose refresh failed kept showing the old figures with nothing on screen, so a stopped server looked live, and a failing log request stopped the whole wallet from rendering. Each live page and the overview now say when they were last updated and how long ago the engine ran, warn when the server cannot be reached, and render the wallet even if the log cannot be read. (3) The stock page's trading-state label used an invented list, so a closed market read 'Open' and normal trading read nothing; it now uses Millistream's real list. (4) On the stock page, Piercing Line and Dark Cloud Cover could never fire: their gap test needed the whole candle below the prior low while also closing above the prior midpoint. They now use an opening gap, the rule the Patterns engine uses. Candles made of one price each (daily buckets on daily data) are no longer scanned, which removes hundreds of false Doji hits. No server restart needed: the pages are read from disk on every load.",
+      "files": [
+        "web/live_common.js",
+        "web/live_signals.html",
+        "web/live_patterns.html",
+        "web/live_cross.html",
+        "web/live_breakout.html",
+        "web/live_overview.html",
+        "web/stock_page.js",
+        "web/patternEngine.js",
+        "CHANGELOG.json"
+      ],
+      "changes": [
+        "web/live_common.js renderEngineNotices(p): a 'health-banner warn' box above the tiles for each force_sell_blocked entry ('Sell now for X is waiting: <reason> (checked <time>). It stays queued.'), for detector_errors ('Pattern detectors raised errors on the last scan: …') and for an exit pass skipped for a reason that is not routine; the routine reasons (no open positions, pre-open, feed still on yesterday, no feed probe yet) show as a muted line instead.",
+        "web/live_common.js markRefresh(ok, lastRun): a line above the tiles, 'Page updated 14:12:05 · engine last ran 2 min ago.', or a warning 'Could not reach the server at 14:12:35; the figures below are from 14:09:05.' when a refresh fails.",
+        "The four engine pages: the log request fails soft (the wallet renders without it), and refresh() calls renderEngineNotices and markRefresh. web/live_overview.html calls markRefresh with the newest engine run.",
+        "web/stock_page.js: STATE_LABELS is Millistream's TRADESTATE list (0 Closed, 5 Trading, 6 Post-market, 8 Halted, 11 Closing auction, 13 Volatility auction and the rest); an unknown code shows as 'State N'. runPatternDetection() skips the scan, with a note, when more than half the candles have high equal to low.",
+        "web/patternEngine.js: Piercing Line needs the second candle to open below the first one's close (Dark Cloud Cover: above it) instead of a full gap of the whole candle."
+      ],
+      "notes": [
+        "25 node checks on the installed files: each kind of notice, escaping of a name, the routine skips staying quiet, nothing shown on a normal run; the refresh line with and without an engine time, after a failed refresh and with an unreadable time; every page wired up; Piercing Line and Dark Cloud Cover firing on textbook candles where the old code never could, and not firing without the opening gap; the trading-state labels; the flat-candle guard skipping one-price daily candles and still scanning minute data. The earlier page suites (fees 20, stop wording 7, Patterns panel 13, no-quote selling 36) still pass.",
+        "With this, every high and medium finding of the 2026-11-15 audit is fixed. About 60 low findings remain."
+      ]
+    },
+    {
+      "version": "0.34.1",
+      "date": "2026-11-16",
+      "source": "live",
+      "title": "Data-file fixes: the names file can no longer be overwritten by a partial copy, the sweep reports what it did not write, the stock page stops rewriting a 9.6 MB file, limit prices must be real numbers, and the daily-bar capture retries its misses",
+      "summary": "Five medium findings from the 2026-11-15 audit about data files. (1) stock_names.csv (59,000 rows) was read with every error swallowed, so a read that failed part-way returned only the rows before the error, and the next update wrote that partial list over the whole file. Only a missing file now counts as empty; any other read error, or more than 1% of rows that cannot be parsed, means the file is left alone and the update is skipped with a log line. An update that changes nothing no longer rewrites the 2 MB file, which removes one rewrite per stock-page poll. (2) The price sweep only counted fetches that raised. A reply that parsed to no rows, or a daily-history fetch that failed, counted as success, so a sweep that wrote nothing read 'no errors'. Both are now counted, named in the sweep message and included in the 'Price sweep' health row. (3) Every stock-page poll rewrote the 9.6 MB state/stock_index.json, which nothing reads; that per-poll write is removed (the sweep still rebuilds the file once per run). (4) A buy limit order accepted NaN or infinity as its price, and the engine booked the limit price even when the market was far below it. Both are fixed; the feature has no page that places orders. (5) The daily-bar capture dropped failed quotes and missing price fields without a record, and stamped the day as captured whatever the count. Every miss is now recorded with its reason. Below 90% of the large caps it retries only the missing stocks on the next runs, at most 3 attempts, before stamping. A normal day costs the same requests as before. Needs a server restart for (2) to (4); (1) and (5) are used from the next engine run and sweep.",
+      "files": [
+        "lib/webScrapper.py",
+        "lib/ohlc_capture.py",
+        "live_signals.py",
+        "app.py",
+        "CHANGELOG.json"
+      ],
+      "changes": [
+        "lib/webScrapper.py _read_names_csv(): returns {} only for a missing file; raises NamesFileUnreadable for any other read error and when more than _NAMES_MAX_BAD_SHARE = 1% of at least 100 rows fail to parse (today's file: 58,976 rows, all parsed). upsert_name_csv, upsert_names_bulk and upsert_sectors_bulk catch it, log 'stock_names.csv not updated: …' and write nothing. upsert_name_csv and upsert_names_bulk rewrite the file only when a row actually changed.",
+        "app.py refresh_one (sweep): update_csvs returning False ('prices parsed to no rows') and a sync_history reason ending in 'failed' are counted in _refresh_all_status['soft'] with up to 5 examples. The sweep message lists them ('N wrote nothing (…)') and no longer says 'no errors' when there are any; _sweep_health counts them with the errors for its 10% rule.",
+        "app.py _do_refresh_one(): the _upsert_index() call and the function itself are removed.",
+        "app.py POST /live-limit-orders: the price must satisfy 0 < price < infinity, which also refuses NaN. live_signals.py limit-order fills: the same check on the stored order, and the fill books min(limit, market) instead of the limit; the order's own limit is kept in the fill record.",
+        "lib/ohlc_capture.py capture_eod_ohlc(..., skip_done=False): a failed quote, a missing price field and a failed write are added to the skip record with their reason. With skip_done a stock whose file already holds today's bar is counted and not requested again. Returns the number of stocks that have today's bar on file.",
+        "live_signals.py maybe_capture_eod_ohlc(): counts attempts per day in state['ohlc_capture_attempts']. Below OHLC_MIN_COVERAGE = 90% of the universe and before OHLC_MAX_ATTEMPTS = 3, the day is not stamped and the next run retries the missing stocks only. When stamped, state['ohlc_capture_coverage'] records bars, universe and attempts. Signals, Cross and Breakout wait for this stamp before their after-close pass, so a bad day delays them by at most a few minutes."
+      ],
+      "notes": [
+        "Built on scratch copies, installed at 14:10 with no engine run in progress. 35 checks: the names file created when missing, untouched when a row is unchanged, written when one changes, left alone with 5 bad rows of 205 or when it cannot be opened, 1 bad row tolerated; a file with an invalid byte part-way through, which the old code rewrote with only the rows before it (under 300 of 5,200) and the new code leaves alone; a copy of the real file read under the new rule; a sweep where two of three stocks wrote nothing (counted, named, health row warn) and a clean one (still 'no errors'); the stock-page refresh writing no index; NaN, infinity, -1, 0 and text refused as limit prices on a spare port and a real price accepted into a temp file; the capture recording a 403 and a missing field, a retry asking only for the missing stocks without duplicating a bar; the stamping rule at 5, 8 and 8 of 10 over three attempts, 9 of 10 at once, and attempts reset on a new day. All earlier suites pass on the live files; the request-volume suite's check for the exact old capture call was updated."
+      ]
+    },
+    {
+      "version": "0.34.0",
+      "date": "2026-11-16",
+      "source": "live",
+      "title": "Owner decisions: a holding with no quotes for 3 sessions can be sold at its last real price, and after-close buys of thin stocks are capped at 5% of the day's volume",
+      "summary": "Two medium findings from the 2026-11-15 audit that change trading behaviour, built as the owner decided on 2026-11-16. (1) A stock an engine holds can stop getting quotes (delisted, or halted for a long time). Every exit, the owner's 'Sell now' included, waited for a live price, so such a position held its slot at the entry value for good. Every position now remembers the last real price it saw. After 3 trading sessions without one, the position is listed on the health banner and its 'Sell now' button unlocks even below the usual +0.75%. 'Sell now' then books it at that last real price, marked unmanaged and left out of the win rate. The engines never sell it by themselves. (2) The liquidity cap: a stock without 3 days of captured volume history fell back to today's volume and allowed up to 100% of it, which is no limit. Signals, Cross and Breakout buy after the close, when the day's volume is final, so those buys now use the normal 5%; Patterns buys during the session and keeps 100%. Measured on 2026-11-16, this changes no current position: all 158 large caps traded by Signals, Patterns and Cross have volume history, and for the 32 of Breakout's 150 names without it, 5% of a normal day is 687,000 kr or more against a slot of about 50,000 kr. It stops a buy only on an unusually thin day. Needs a server restart for the health row; the engines and pages use it already.",
+      "files": [
+        "lib/engine_common.py",
+        "live_signals.py",
+        "live_cross.py",
+        "live_breakout.py",
+        "app.py",
+        "web/live_common.js",
+        "web/live_signals.html",
+        "web/live_patterns.html",
+        "web/live_cross.html",
+        "web/live_breakout.html",
+        "web/live_widget.js",
+        "CHANGELOG.json"
+      ],
+      "changes": [
+        "lib/engine_common.py liquidity_verdict(..., session_complete=False): with True, the intraday fallback caps at max_participation (5%) of the day's volume instead of 100%. History-based verdicts are unchanged.",
+        "live_signals.py (close-confirmed buys and limit-order fills), live_cross.py: session_complete=close_entry_pass. live_breakout.py enter(), which runs only in the close-confirmed pass: session_complete=True. live_patterns.py unchanged.",
+        "live_signals.py apply_exit_checks(): a real quote is remembered on the position as last_quote {price, date}. Without one, the trading sessions since the last real quote (or since the entry) are counted with the exchange calendar; from NO_QUOTE_FLAG_SESSIONS = 3 the position goes into state['unquoted_positions'] {ticker, sessions, since, last_price}, rewritten on every exit pass. A queued 'Sell now' on such a position is booked as MANUAL at last_price, with unmanaged=True and no_quote {sessions, since}, and pays the sell fee if it was opened under the fee model. Below 3 sessions a 'Sell now' still waits for a quote, as before. Nothing is ever sold automatically.",
+        "app.py: a '<Engine> positions without quotes' warn row on the health banner per engine with such a holding. The by-version table leaves unmanaged trades out of the win rate and average return (they stay in the P&L), like STALE ones.",
+        "web/live_common.js: scoredTrades() leaves out unmanaged trades; unquotedMap() and noQuoteSellTitle(). The four engine pages unlock 'Sell now' for an unquoted holding whatever its unrealised figure and say what the sale will do. web/live_widget.js: the same win-rate rule in its two scoring spots, and a closed no-quote sale explains how it was priced."
+      ],
+      "notes": [
+        "Built on scratch copies, installed at 14:03 with no engine run in progress; the 14:03 run was the first on it and every open position then carried its last real price. 36 checks: the 5% fallback after the close and 100% in session, history unchanged, the call sites, a Breakout buy of a thin name capped at 40k where the old code took the full 50k slot; a holding flagged after 3 sessions and not before, sold at its last real price only on request (the old code deferred it forever), no quote at all, never quoted since the entry, the Christmas closures not counted, a recorded price of 0, the sell fee; 3,000 random positions with a real quote booked exactly as before; the health row, the by-version table, the pages and the trade window. Checked on the real wallets: no closed trade is unmanaged without being STALE, so no win rate changes today. All earlier suites pass on the live files; two of them compared whole wallets and were updated to set the two new fields aside.",
+        "No strategy-version bump. Signals' and Cross's after-close buys under sig-13 and x-6 have not happened yet (the first is today's close pass). For Breakout, none of the 18 open positions would have been sized differently: the four without volume history had a 5% cap of 1.4 to 15 million kr against about 50,000 kr. The no-quote sale only happens when the owner asks for it. Each history row records the change."
+      ]
+    },
+    {
+      "version": "0.33.2",
+      "date": "2026-11-16",
+      "source": "live",
+      "title": "Health monitoring: alerts no longer go quiet behind a standing warning, the price sweep and engine crashes get their own rows, and one engine's fault is no longer hidden in the 'All engines' row",
+      "summary": "Four medium findings from the 2026-11-15 audit about problems that could go unnoticed. (1) The health watchdog pushed a phone alert only when the single worst status changed. One standing problem, such as an orphaned Sell-now request or a calendar warning, kept that status the same and silenced every later fault at that level, including all engines going dark. It now alerts whenever a row is new or worse than at the last alert, says 'recovered' when everything is clear, and skips the first check after the Mac wakes so a catch-up in progress does not raise a false alarm. (2) The price sweep that rewrites every stock's price files had no health row, so a dead sweep only showed up as Patterns going quiet. A 'Price sweep' row now says whether the scheduler is alive, whether a sweep is stuck, and whether the last one failed or had many failures. (3) The 'All 4 engines' row merged the engines whenever all of them were behind and took its status from the healthiest one, so an engine that had stopped days earlier disappeared into a mild 'Mac asleep' line. It now merges them only when they stopped within 15 minutes of each other. (4) An engine that failed part-way through a run kept a fresh 'last run' time, because its sales are saved first, so the page read healthy while its scan and buys had stopped. Engines now record such a failure, the banner shows it (critical after three runs in a row), and the next clean run clears it. Needs a server restart for the rows and the watchdog; the engines record failures from their next run.",
+      "files": [
+        "app.py",
+        "live_signals.py",
+        "CHANGELOG.json"
+      ],
+      "changes": [
+        "app.py _health_watchdog_message() / _health_watchdog_pass(): the watchdog remembers {row: status} for every row that is not ok (never the detail text, whose ages change every pass). It pushes when a row is new or its status is worse than at the last alert, listing new rows first ('new: …', 'still: …'); rows that only improved are remembered without a push; 'recovered' when no row is left. A pass that comes more than 5 minutes later than the 15-minute interval means the Mac slept, and only notes the wake. A push that fails to deliver is retried on the next pass, as before.",
+        "app.py _sweep_health(): the 'Price sweep' row. warn when scheduled sweeps are switched off in Settings; ok while running, warn when still running after 60 minutes; critical when the scheduler has not checked the clock for 5 minutes ('restart the server'); warn when the last sweep failed outright or more than 10% of its instruments failed; otherwise ok with the minutes since it finished. _refresh_all_status now carries started_at and ok, and the scheduler's clock is module level (_AUTO_REFRESH_SCHED) so the row can read it.",
+        "app.py _live_health(): the 'All N engines' row is used only when every engine stopped within _HEALTH_COLLAPSE_SPREAD_MIN = 15 minutes of the others (judged on last_run while the market is open, on the last in-session run otherwise). Otherwise each engine keeps its own row.",
+        "live_signals.py note_engine_outcome(): __main__ records a run that raised, per engine, in state/engine_crashes.json {ts, since, count, error, where}, with the feed token scrubbed from the error text, and removes the record after that engine's next clean run (no write when there is nothing to clear). Never raises.",
+        "app.py _crash_rows(): one health row per recorded failure, '<Engine> run', warn, or critical from the third consecutive failure: 'its run at 10:03 failed: KeyError: … at live_patterns.py:612. The run stopped part-way, so whatever comes after that point (scan, buys, page data) did not happen'."
+      ],
+      "notes": [
+        "Built on scratch copies, installed at 13:48 with no engine run in progress. 49 checks: what triggers a push (including the audit's case: a standing critical row plus all engines going dark now alerts; the old code stayed quiet), the wake-up skip, a failed delivery retried, recovery; every state of the price-sweep row; a sweep that raised recording ok False with its times; /live-health on crafted wallets with four engines stopped together (one merged row) and one stopped two days earlier (four rows, that one critical; the old code merged it); crash rows for one and four failures, a malformed record and an unreadable file; the engines recording, counting, keeping the first time, clearing, not writing on a clean run, never leaking the feed token, and not raising when the record cannot be written. All earlier suites still pass on the live files: broker fees 89 + 31, stop-loss 82, Patterns/Cross 118, scheduler 41, engine fixes 42, security and request volume.",
+        "The page banner needed no change: it already lists every row that is not ok."
+      ]
+    },
+    {
+      "version": "0.33.1",
+      "date": "2026-11-16",
+      "source": "live",
+      "title": "Engine fixes: a sale is saved before its 'Sell now' request is cleared, one engine run at a time, and Signals never fills at a saved price",
+      "summary": "Three medium findings from the 2026-11-15 audit, all in the engines. (1) Patterns, Cross and Breakout booked their sales and then removed the answered 'Sell now' requests from the queue, but only saved the wallet at the very end of the run. If anything failed in between, the sale was lost while the request was already gone, and the sell notification still went out. Signals was fixed for this in 0.23.0; Breakout turned out to have the same gap. All three now save the wallet right after the sales and clear requests the way Signals does, which also drops a request whose position was already sold (it used to stay queued and sell the next position opened in that name). (2) Nothing stopped two engine runs at once: launchd never starts the job twice, but the server's manual-run route or a run started by hand could, and both then rewrote the same wallet files. A lock file now lets only one run through; a second one logs that it skipped. (3) When a stock's quote request fails, Signals scans it on the close saved in its price file. Its buy step and its limit-order fills used that saved close as a fill price. They now skip the name with a reason. No change on a normal run.",
+      "files": [
+        "live_signals.py",
+        "live_patterns.py",
+        "live_cross.py",
+        "live_breakout.py",
+        "CHANGELOG.json"
+      ],
+      "changes": [
+        "live_patterns.py, live_cross.py, live_breakout.py: right after apply_exit_checks, save_state(state) when anything was closed, then L.reconcile_force_sells(...) instead of consume_force_sells (Breakout already reconciled but did not save first). Breakout saves after restore_targets, so the real targets are what reach the disk.",
+        "live_signals.py acquire_engine_lock(): an exclusive non-blocking flock on state/.engines.lock, taken at the start of __main__. A second run exits at once with '[time] another engine run is still in progress (state/.engines.lock is held) — skipping this one' in live_signals.log. The lock ends with the process, so it cannot go stale. If the lock file cannot be opened or locked for another reason, the run goes ahead without it.",
+        "live_signals.py quote_is_live(): false for a missing quote and for the two stand-ins ('csv-fallback', 'stale'). The buy step skips such a candidate with 'no live quote — scanned on the saved close only' before taking a fill price; the limit-order step treats it as no market yet. The scan still uses the saved close, as before, so the name stays visible."
+      ],
+      "notes": [
+        "Built on scratch copies, installed at 13:41 with no engine run in progress. 42 checks: for each of Patterns, Cross and Breakout a run made to fail right after its sales, old code against new; the old code loses the sale with the request already removed, the new code has the sale and the cash on disk and the queue cleared (the request and an orphan); a normal run and a run with nothing to sell; the lock refusing a second process and released when the first ends, and failing open; the buy and limit-order steps checked in the code. The broker-fee, stop-loss and Patterns/Cross suites (89, 82, 118) still pass on the live files.",
+        "Signals' buy-step change applies from today's close-confirmed pass, the first under sig-13, so no version mixes trades from before and after it. Not changed: the server's manual-run route itself (no page uses it); with the lock it can no longer run beside launchd."
+      ]
+    },
+    {
+      "version": "0.33.0",
+      "date": "2026-11-16",
+      "source": "live",
+      "title": "Broker fees: every engine pays them on each buy and sell, and every page shows results after fees",
+      "summary": "High-severity finding from the 2026-11-15 audit: no engine booked any trading cost, so cash, P&L, return, win rate and the by-version tables were all before fees. The owner set the model on 2026-11-15: the fee grows with the order size, about 0.044% of the order value (20 kr on 45,000 kr, about 31 kr on a 70,000 kr position), on the buy and again on the sell, in all four engines; trades booked before this are shown after fees without rewriting the record. From now on every buy pays its fee out of cash, every sell pays its fee out of the proceeds, and a closed trade's P&L and return are after both, with the before-fee figures kept beside them. Positions opened before this change close exactly as they always did. For display, the server adds an estimated fee to every older trade (and to the buy of every older position still open) each time a wallet is read, lowers the cash shown by the same amount so equity and return agree, and says so in a line under the tiles. The break-even win rate includes the fees. Realised P&L after fees on today's record: Signals -2,020 becomes -17,103, Patterns +10,013 becomes +2,677, Cross -7,370 becomes -9,107 (Breakout has closed nothing yet). The engines use the new booking from their next run; the pages need a server restart.",
+      "files": [
+        "lib/engine_common.py",
+        "live_signals.py",
+        "live_patterns.py",
+        "live_cross.py",
+        "live_breakout.py",
+        "app.py",
+        "web/live_common.js",
+        "web/live_signals.html",
+        "web/live_patterns.html",
+        "web/live_cross.html",
+        "web/live_breakout.html",
+        "web/live_overview.html",
+        "web/live_widget.js",
+        "web/help.html",
+        "CHANGELOG.json"
+      ],
+      "changes": [
+        "lib/engine_common.py COURTAGE_RATE = 20 / 45000 per order and courtage(order_value), rounded to the öre. No minimum fee: the owner gave none.",
+        "lib/engine_common.py position_size(): when cash is what limits the size, shares are trimmed until the order plus its fee fits in cash. Unchanged whenever the target or the cap limits the size (4,662 of 5,000 random sizings identical).",
+        "Buys (live_signals.py close-confirmed entry and limit-order fill, live_patterns.py, live_cross.py, live_breakout.py): fee = courtage(cost), cash -= cost + fee, and the position stores entry_fee_sek. cost_sek stays the order value, so sector concentration and the buy notification are unchanged.",
+        "live_signals.py apply_exit_checks(), shared by all four engines: a position with entry_fee_sek pays courtage(proceeds) on the sell; cash += proceeds - sell fee; pnl_sek and ret_pct are after both fees; the trade stores fee_sek (buy + sell), gross_pnl_sek and gross_ret_pct. A position without entry_fee_sek (opened before this version) is booked byte for byte as before, so no trade is costed on one side only. Exit prices and which exits trigger are unchanged.",
+        "lib/engine_common.py costs_view(wallet): a copy for display. Each closed trade without fee_sek gets fee_sek = courtage(buy value) + courtage(sell value), fee_estimated, gross_pnl_sek and gross_ret_pct (the stored figures), and pnl_sek / ret_pct after that fee. Cash is lowered by every estimated fee, including the buy fee of an older position still open, and a costs block reports the rate, booked and estimated totals and the booked cash. The input is never modified and nothing is written.",
+        "app.py _shown(): the four wallet endpoints (/live-portfolio, /live-patterns-portfolio, /live-cross-portfolio, /live-breakout-portfolio) and the per-version rollup on /changelog serve costs_view(). Engine runs, health checks and the force-sell handler keep reading the wallet files as stored. If the view ever fails, the stored wallet is served instead.",
+        "web/live_common.js applyCosts(): called by every engine page and the overview with the wallet it fetched. It sets the round-trip fee used in the break-even win rate, (|SL| + fees) / (TP + |SL|), also in the by-version table (verBreakeven), and writes a line under the stat tiles: 'All figures are after broker fees: 0.044% of each order, on the buy and on the sell.' plus, when older trades are involved, how many got an estimated fee, the total and the booked cash. With a server that has not been restarted (no costs block) it does nothing.",
+        "web/live_widget.js trade window: a Fees line. Closed trade: the fee, '(estimated …)' for an older trade, and the result before fees. Open position opened under this version: the fee paid on the buy.",
+        "web/help.html: a 'Broker fees' rule under the live engines."
+      ],
+      "notes": [
+        "Built on scratch copies and installed in one step at 13:34 with no engine run in progress (the 13:35 run of all four engines was the first on the new code and finished cleanly) (the script refuses otherwise), library first, so a run starting during the swap could only combine the new library with old engine files, which is safe.",
+        "Tests on the live files: 89 engine checks (fee amounts; 5,000 random sizings never overdraw and never get larger; 3,000 random positions from before the model and every exit reason booked exactly as before; 2,000 random costed round trips where wallet cash moves by exactly the trade's booked result; the display view on malformed, empty and real wallets, never modifying its input and reconciling cash with trades; every buy site in the four engines found by parsing the code; a Patterns buy at 09:20 and sale at the target, a Breakout entry and a Cross close-confirmed entry end to end in a temp folder), 31 server checks on a spare port (the four endpoints and the by-version rollup after fees, a 28-SEK winner becoming a loss after fees, the stored wallet untouched, the view failing soft) and 20 page checks. Every earlier suite still passes: 82 stop-loss, 118 Patterns/Cross, 41 scheduler, the 0.30.x security and request-volume tests, 40 page checks.",
+        "Review: two independent reviewers and a verifier were started; the money-flow reviewer and the verifier stopped on the usage limit before reporting. The call-site reviewer found no defect: it confirmed every buy site, that no other code moves wallet cash, that no trading decision reads pnl_sek or ret_pct (cooldowns use exit date and reason), that Breakout's slot sizing and Cross are unaffected beyond the intended fee, and it ran a round trip and a legacy exit itself. It raised two rollout points, both handled: a run that loaded the old library and then the new engine files would fail at its first buy (hence the install between runs, library first), and a rollback while positions opened under this version are still open would book their sale without a fee while the buy fee had already been paid (if this is ever rolled back, close or note those positions first).",
+        "No strategy-version bump. Fees change what is booked, not when the engines buy or sell, and because every older trade is shown with an estimated fee, no version's figures mix trades before and after fees. Each engine's history row notes the change. The two Patterns positions bought this morning (Latour B, Sectra B) were opened before this version, so they will close without a booked fee and be shown with an estimated one, like every older trade.",
+        "Needs a server restart for the pages. Until then the pages show older trades before fees beside new trades after fees."
+      ]
+    },
+    {
+      "version": "0.32.2",
+      "date": "2026-11-16",
+      "source": "live",
+      "title": "Four points from the independent review of 0.31.0 and 0.32.0: the gap fill checks the opening price it uses, and Patterns holds on two more kinds of broken price data",
+      "summary": "An independent reviewer went through the Patterns, Cross and stop-loss changes of 2026-11-15 before the first session they trade in. It found nothing that raises, books a wrong price or wrongly blocks or allows an entry on a normal day, and confirmed on the real price files that old and new code detect the same seven fires. It raised four smaller points, all fixed here before the open, while no trade exists yet under sig-13, pat-6 or x-6. (1) The gap fill used whatever opening price the quote carried. The quote has no date, so before the delayed feed reaches today's session that price is the previous session's open; and one bad opening print would have priced the whole position. The open is now used only when the feed is known to be on today's session, and only when it is not more than 20% under the price the engine sees. Otherwise the stop-out is booked by the ordinary rule and the trade says why. (2) Patterns' test for a finished candle looked at when the price file was written, not at what was in it. If the feed was further behind than usual when a file was fetched, the session inside could still stop early. The scan now also counts how many names have a print from the last 10 minutes of the previous session and holds entries when fewer than half do. (3) If more than a quarter of the price files were current but had no trades for the previous session (a closure missing from the holiday list, or the feed serving an old window), every name was skipped one by one and the run looked like 'nothing fired'. That now holds entries with its own reason, which Cross also sees. (4) The trade window said a stop is 'never booked more than 4% under the stop', which is not true on a gap; reworded.",
+      "files": [
+        "live_signals.py",
+        "live_patterns.py",
+        "web/live_widget.js",
+        "CHANGELOG.json"
+      ],
+      "changes": [
+        "live_signals.py session_open_is_todays(): whether the open in a quote fetched now can be today's. The lag probe is the evidence when this process has one: probe_data_lag() now remembers the trade time it saw (_PROBE_TRADE_DT), and live_signals probes on every market-hours tick before any engine books an exit; the other three engines run in the same process and see it. Without a probe the clock decides: a trading day, at or after 09:20 (GAP_OPEN_TRUST_MIN, the minute live_breakout already waits for).",
+        "live_signals.py apply_exit_checks(), SL branch: an open at or below the stop is refused as the gap reference when session_open_is_todays() is false, or when it is more than GAP_OPEN_MAX_BELOW = 20% under the price seen. The stop-out is then booked exactly as before sig-13, and sl_fill carries open_refused with the reason.",
+        "live_patterns.py last_print_minute() and the scan loop: for each name that passed the per-name test, the local minute of its newest print in the previous session. bar_health gains complete (names with a print in the session's last BAR_TAIL_MIN = 10 minutes) and scanned. Fewer than MIN_COMPLETE_SHARE = 50% holds the run: 'price files look cut short — only N of M names have a print from the last 10 minutes of the <date> session (newest print HH:MM); was the feed behind when they were fetched?'. Judged over the scan, never per name: a thin name that last traded at 15:45 is still scanned.",
+        "live_patterns.py scan gate: more than MAX_STALE_SHARE = 25% of the files current but without the previous session also holds the run: 'no trades on <date> in N of M price files that are otherwise current — was the exchange closed that day (a date missing from the holiday list), or is the feed serving an old window?'.",
+        "web/live_widget.js, open position, Stop line: '…at the market if the price is already below it, at most 4% under the stop. If the stock opens below the stop, it sells at that opening price or lower (at most 4% under the open), never at the stop it skipped.'"
+      ],
+      "notes": [
+        "Review: one independent agent, read-only on the repo, no feed access. It ran the new stop fill on 40,000 random cases (never above the old fill, never above the open on a gap, a non-gap stop-out identical to before), forced a stop on every open position of all four real wallets in memory (nothing raised), compared the detectors on the real files, checked _downtrend_before against a direct 5-session calculation in 632 short-window cases (the old code was wrong in 65), and checked that no reader trips over the rebooked BioArctic trade. Not covered by it: what the feed really sends as openprice before the first print of the day.",
+        "Tests after the fixes, on the live files: 82 stop-loss checks (new: feed still on the previous session, no probe before and after 09:20, a Saturday, an unreadable clock stamp, an open of 0.0001, an open 20.1% and 19.9% under the price seen, the probe remembering and keeping its last good reading), 118 Patterns/Cross checks (new: every file cut short, 3 of 8 and 4 of 8 complete, one thin name ending 15:45, 2 of 8, 3 of 8 and 8 of 8 files without the session, Cross seeing each hold) and 7 widget checks. Dry run on today's real price files with a 09:20 clock: 158 checked, none behind, 155 with a print in Friday's last ten minutes, nothing held, the same 7 fires.",
+        "No version bump: applied at 08:02 on 2026-11-16, before the first session of sig-13, pat-6 and x-6, with no trade under any of them. Their history rows are extended instead.",
+        "A known gap that remains, by the reviewer's own description narrow: a stock that has not traded yet today still shows the previous session's quote after the feed as a whole has moved on. The probe cannot see that for a single stock."
+      ]
+    },
+    {
+      "version": "0.32.1",
+      "date": "2026-11-15",
+      "source": "live",
+      "title": "The price sweep catches up when it is overdue, and the BioArctic stop-out is rebooked at the price it could really have sold at",
+      "summary": "Two follow-ups to 0.31.0 and 0.32.0, both approved by the owner on 2026-11-15. (1) The server's scheduled price sweep picked an interval (15 minutes in market hours, otherwise 4 hours with the current settings) and then slept for all of it in one go. That sleep does not advance while the Mac is asleep, and the interval was fixed when the sleep began: a laptop that slept overnight woke with hours of sleep still to run, and a sweep that ended at 08:55 slept until 12:55, straight through the market open. Since 0.31.0 Patterns refuses price files that are older than yesterday's close, so on those mornings it would have held its entries until late morning. The scheduler now looks at the clock every 30 seconds and starts a sweep as soon as the interval that applies right now has passed since the last sweep ended. A sweep is still only started when one is due. In practice that is at most one extra sweep per wake-up and one at 09:00 on a trading day (about 1,900 requests each, the size of every other sweep); a sweep started by hand now resets the clock, which removes one. (2) The one trade the old stop-loss rule had flattered, BioArctic B on 2026-11-03 in the Signals wallet, is rebooked from 294.81 to the 286.60 open. The Signals wallet is 1,848 SEK lower. Needs a server restart for the scheduler change; the wallet correction is already in place.",
+      "files": [
+        "app.py",
+        "CHANGELOG.json"
+      ],
+      "changes": [
+        "app.py _auto_refresh_loop(): a 30-second poll (_AUTO_REFRESH_POLL_S) around _auto_refresh_tick() instead of one long sleep. The loop body is wrapped in try/except: an exception used to end the daemon thread silently, and scheduled sweeps stopped until the next restart.",
+        "app.py _auto_refresh_tick(): a sweep is due when the time since the last full sweep ended is at least the interval for the current moment. 'Ended' is the new _refresh_all_status['finished_at'], set by every full sweep (scheduled, start-up or Update All); until one has finished in this process the interval is measured from start-up, which the start-up sweep covers. If a sweep is already running nothing is started.",
+        "app.py, waking up: two polls more than 120 seconds apart (_AUTO_REFRESH_WAKE_GAP_S) mean the process was suspended. The first poll after that only logs it, so the network is back before a catch-up sweep starts; the next poll, 30 seconds later, sweeps if one is overdue. A slow sweep is not mistaken for a pause.",
+        "app.py _auto_refresh_interval(): the interval and its label for a given local time, with the same three cases as before (weekend, market hours, off-hours). A value in settings.json that is not a number, or is below the minimum, falls back to the default instead of raising or tightening the schedule.",
+        "state/live_portfolio.json (data correction, not code): BioArctic B, entered 2026-11-02 at 310.20, stop 307.098. Exit 294.81408 -> 286.60, P&L -3,461.83 -> -5,310.00, return -4.96% -> -7.61%, wallet cash -1,848.17. The trade keeps orig_exit_price, orig_pnl_sek, a note and an sl_fill stamp. The file as it was is saved in state/backups/manual/live_portfolio.before-bioarctic-rebook.2026-11-15.json."
+      ],
+      "notes": [
+        "Scheduler verified with a fake clock and a stubbed sweep (nothing fetched), 41 checks: the interval at 08:59, 09:00, 16:59, 17:00 and at weekends; missing, text, zero and negative settings; three sweeps in an hour of market time, each 15 minutes after the previous one ended; a sweep that ended at 05:17 followed by one at 09:00 and 09:15; evening sweeps 4 hours apart; the Mac asleep from 18:00 to 08:50 (first poll only notes the wake, the second sweeps, then 09:06, no burst); a one-hour nap inside a 4-hour interval (nothing); a manual sweep resetting the clock; a running sweep never doubled; auto-refresh switched off and on; a 5-minute sweep not read as a pause; the loop surviving an exception. The 103 security and request-volume checks from 0.30.1 and 0.30.2 still pass.",
+        "The wallet edit was made between two engine ticks with no engine process running, written atomically, and was still in place after the next two ticks.",
+        "Request rate: unchanged in steady state (same intervals, measured the same way, from the end of one sweep to the start of the next). The extra sweeps are the catch-up after a pause and the one at the market open; both were described to the owner and approved before the change.",
+        "Still open from the audit's monitoring group: the sweep has no row on the health banner, so a sweep that stops is only visible through Patterns holding its entries."
+      ]
+    },
+    {
+      "version": "0.32.0",
+      "date": "2026-11-15",
+      "source": "live",
+      "title": "A stop-loss the stock opens below is booked at the opening price, not above it (sig-13)",
+      "summary": "High-severity finding from the 2026-11-15 audit, in the exit code all four engines share. A stop-out is booked at the lower of the stop and the price the engine sees, but never more than 4% under the stop, so that one odd print cannot invent a huge loss. On an overnight gap deeper than 4% that floor booked a price above anything the stock had traded so far that day. It happened once: BioArctic B was bought at the 2026-11-02 close for 310.20 with a stop at 307.10, opened the next morning at 286.60, was trading around 290 when the engine looked at 09:17, and was booked out at 294.81 (the stop times 0.96). That flattered the Signals wallet by about 1,850 SEK, 23% of sig-12's whole gross result. The rule is now: if the session opened at or below the stop of a position carried in from an earlier day, the stop price never traded, so the reference is that opening price instead of the stop. The fill is the lower of the open and the price seen, and the 4% floor is measured from the open. Nothing else changes: a stop breached during the session, a take-profit, a timeout, a manual sell and a position opened the same day all book exactly as before, and which positions stop out is unchanged (the test is still the price the engine sees against the stop). The opening price comes from the quote the engines already fetch, so there is no extra request. The BioArctic trade itself is left as booked.",
+      "files": [
+        "live_signals.py",
+        "web/live_widget.js",
+        "web/help.html",
+        "CHANGELOG.json"
+      ],
+      "strategy_bumps": [
+        {
+          "engine": "signals",
+          "from": "sig-12",
+          "to": "sig-13",
+          "reason": "A stop the stock gapped through is booked at the open or lower, never above it"
+        }
+      ],
+      "changes": [
+        "live_signals.py get_live(): passes the quote's openprice through as 'open'. Same request as before.",
+        "live_signals.py apply_exit_checks(), SL branch: gapped = the quote has a positive open, that open is at or below the stop, and the position's entry_date is before today. The reference price is the open when gapped and the stop otherwise; fill = max(min(price seen, reference), reference x (1 - MAX_SL_SLIP)). With no usable open in the quote the old formula applies unchanged.",
+        "live_signals.py apply_exit_checks(): every stop-out now carries sl_fill {seen, open, gap, capped} on the closed trade: the price the engine saw, the session's open, whether the stop was gapped through, and whether the 4% floor lifted the fill above the price seen. Other exits get no such key.",
+        "live_signals.py MAX_SL_SLIP comment: rewritten to say what the floor is measured from, with the BioArctic case.",
+        "web/live_widget.js: the trade window's Stop line for an open position adds 'If the stock opens below the stop, it sells at that opening price or lower, never at the stop it skipped'. For a closed stop-out that was gapped it says 'the stock opened at X, below the stop, so the stop price never traded' instead of the generic sentence; trades closed before this version have no sl_fill and keep the old wording.",
+        "web/help.html, Breakout stop rule: 'a stop is never booked more than 4% below the stop price, so a deep overnight gap reads kinder than it was' replaced by the new rule."
+      ],
+      "notes": [
+        "Built and tested on a scratch copy and swapped in atomically. 66 Python checks compare the engine before and after: the BioArctic numbers (294.81408 before, 286.60 after, cash and P&L consistent); a shallow gap, a gap with the price below the open, a gap plus a far lower print (floored 4% under the open, where the old code floored it above the open), an open exactly at the stop, a stock that opened below the stop but trades above it (no exit, as before); a missing, zero, negative, text or boolean open; a position opened the same day; TP, MANUAL, TIMEOUT, STALE and csv-fallback quotes identical to before; 4,000 random stop-outs (2,654 without a gap identical to the old fill, 1,346 gapped all inside [min(seen, open), open] and never above the old fill); get_live with and without openprice; and one run through the Patterns engine in a temp folder. 7 node checks cover the widget text. The 104 Patterns/Cross checks from 0.31.0 were rerun against the new live_signals.py.",
+        "Version bumps: Signals goes to sig-13 because sig-12 has 159 closed trades booked under the old rule. Patterns and Cross stay at pat-6 and x-6: those versions were created earlier today and have no trade yet, so their history rows are extended instead. Breakout stays at brk-1: it has never closed a trade, so every Breakout stop-out ever booked falls under the new rule and a bump would suggest a difference that does not exist.",
+        "Not changed: the engine still decides a stop-out from the price it sees on its 3-minute look, not from the day's open or low. A stock that opens below the stop and is back above it at the first look is not stopped out. Changing that would change which trades stop out, which is a strategy decision.",
+        "Audit finding closed: stop-loss gap-fill floor (high). The one trade it affected, BioArctic B 2026-11-03, keeps its booked 294.81; correcting it would lower the Signals wallet by about 1,850 SEK and needs the owner's say."
+      ]
+    },
+    {
+      "version": "0.31.0",
+      "date": "2026-11-15",
+      "source": "live",
+      "title": "Patterns no longer trades an old or half-finished candle, and no longer hides its own buys from Cross (pat-6, x-6)",
+      "summary": "Two high-severity findings from the 2026-11-15 audit, both in the Patterns scan, plus one detector bug fixed in the same version so the Patterns record is not split twice. (1) Patterns detects on 'yesterday's candle', built from the minute prints in each stock's 7-day price file. Only the server's sweep writes those files and the engine never checked what was in them. A file that had not been refreshed for days was read as yesterday and the same pattern fired again every morning; a file last written before the close (the sweep runs every 15 minutes in market hours, far less often after them, and not at all while the Mac sleeps) gave a candle missing the last hour and the closing auction. Rebuilding the finished candle from the minute archive for all 45 pat-4/pat-5 entries shows 4 were bought on a candle that did not match it: Addnode Group B, Beijer Ref B and Loomis on 2026-11-10 and Tieto on 2026-11-12. On two of them the finished candle fired no pattern at all. A name is now scanned only when its file was written after the previous session had fully printed (close + 20 minutes) and its newest completed bar is that session's. When more than 25% of the names fail that test, the price files as a whole are behind: entries are held for the run and the reason is shown on /live-patterns and passed on to Cross. (2) Patterns skipped the names it already holds before detection, and the list it publishes for Cross is rebuilt on every scan. Cross needs a 2+-pattern fire, which is exactly what Patterns buys in the morning, so by the close (the only moment Cross can act) those names had left the list: Cross could only ever see names Patterns had refused or already sold. One Cross trade since x-4 is the result. Held names are now scanned and published like any other and are only left out at Patterns' own entry step. (3) The downtrend test borrowed older closes in the wrong order, so in a short week it measured the fall over a shorter window than intended. No TP, SL, hold period, sizing or pattern definition changed. Exits are untouched and still run on every tick, including a held one.",
+      "files": [
+        "live_patterns.py",
+        "live_cross.py",
+        "web/live_patterns.html",
+        "CHANGELOG.json"
+      ],
+      "strategy_bumps": [
+        {
+          "engine": "patterns",
+          "from": "pat-5",
+          "to": "pat-6",
+          "reason": "Yesterday's candle must be the finished previous session (entries held when the price files are behind); downtrend window order fixed"
+        },
+        {
+          "engine": "cross",
+          "from": "x-5",
+          "to": "x-6",
+          "reason": "The pattern half now includes names the Patterns wallet holds; it is down, with the reason, when Patterns held its scan"
+        }
+      ],
+      "changes": [
+        "live_patterns.py load_intraday(): returns the minute rows and the time the 7-day file was last written, read off the open file handle so it always describes the bytes that were read. webScrapper.update_csvs rewrites the file on every successful fetch and leaves it alone when a fetch parsed nothing, so that time is when the prints were last pulled from the feed. load_intraday_minute_closes() is kept as a wrapper.",
+        "live_patterns.py yesterday_bar_problem(), previous_session(), bar_settle_time(), completed_bar_index(): a name passes when its file was written at or after the previous session's close plus BAR_SETTLE_MIN = 20 minutes (17:50 on a full day, 13:20 on a half-day; the closing auction reaches this 15-minute-delayed feed at about 17:46) and its newest bar dated before today is that session's. Two different failures are told apart: 'price file last refreshed <time>, before the <date> session had fully printed' (the file is behind) and 'no trades on <date>' (the file is current, the stock did not trade).",
+        "live_patterns.py main(), scan loop: a name that fails is not scanned and is listed with its reason under NOT SCANNED in the log. Every scan writes state['bar_health'] {ts, expected, checked, behind, no_print, behind_sample, no_print_sample, newest_fetch, held, reason}. More than MAX_STALE_SHARE = 25% of the scanned names behind (or no readable price file at all) holds the entry stage for that run: nothing is bought, last_entry_gate carries 'price files behind — N of M names not refreshed since the <date> session fully printed (newest refresh <time>); is app.py's sweep running?', and the log says ENTRIES HELD THIS RUN. Exits run before the scan and are not affected.",
+        "live_patterns.py main(), held names: the scan no longer skips a name the wallet already holds. Its fire is tagged held, published in recent_pattern_fires with held: true, and dropped at the top of the entry loop without being listed as a blocked fire.",
+        "live_patterns.py _downtrend_before(): the closes borrowed from the daily history are appended newest first, so the last element is the oldest close as the comparison assumes. Only differs from pat-5 when two or more closes are borrowed (fewer than five earlier bars in the 7-day file: a holiday week or a day without a print).",
+        "live_patterns.py detect_patterns_on_yesterday(): takes today as an argument and picks the bar through completed_bar_index(); same bar as before for a healthy file.",
+        "live_cross.py fresh_pattern_fires(): when Patterns' bar_health says its last scan today was held, the pattern half is reported down with that reason ('patterns held its scan — price files behind …') and no fire is used, so Cross does not trade off the few names that happened to have a current file. A hold from an earlier day, or one without a timestamp, is ignored.",
+        "web/live_patterns.html, 'Blocked this run': names left out of the scan are named in the panel's subtitle ('Not scanned this run, of 158 names: 1 whose price file has not been refreshed since the 2026-11-13 session (…)'). The subtitle is now reset on every refresh; it used to keep saying 'the entry stage did not run' after the gate had lifted. A held scan needs no page change: the existing gate line shows the reason."
+      ],
+      "notes": [
+        "Built and tested on a scratch copy, then swapped in with an atomic replace, so launchd never imported a half-edited engine. 104 Python checks run the old and the new engine side by side on made-up price files in a temp folder (no real wallet, no Millistream, urlopen raises): the old engine buys a name whose half-finished candle showed two patterns while the finished one shows none, the new one refuses it and still buys the healthy names; 2 of 8 names behind is a per-name skip, 3 of 8 holds the run; a days-old file, a stock with no trade, no files at all, the half-day settle time, the Monday/Friday calendar; exits still book on a held run; a bought name stays in the published list on the next tick (the old engine drops it); Cross accepts a held name as a candidate and reports a held scan as its pattern half being down. 13 node checks cover the page text. On the real price files with a simulated Monday 09:20 clock, old and new detect the same 7 fires and block the same names, and all 158 files pass the new test.",
+        "What changes in practice: on a morning where the price files have not been refreshed since the previous close (the Mac slept through the evening and the server's sweep has not run yet), Patterns now waits for the sweep instead of buying at about 09:17. The wait ends on the first tick after the sweep has rewritten the files.",
+        "Not done here, and worth deciding: the sweep's timer is a plain sleep of 15 minutes (market hours) or 240 minutes (off-hours), so after the Mac wakes it can be hours before the next sweep. Making it catch up as soon as it is overdue would add at most one sweep per wake-up; left for the owner to approve because it is extra polling. A health row for the sweep itself is part of the open monitoring findings.",
+        "Audit findings closed: Patterns stale and half-finished bar (high), Patterns hides held names from Cross (high), _downtrend_before order (medium). Still open from the trading group: stop-loss fills on a gap-down, and the missing cost model."
+      ]
+    },
+    {
+      "version": "0.30.2",
+      "date": "2026-11-15",
+      "source": "live",
+      "title": "Fewer Millistream requests: the update jobs ask only what is worth asking, the EOD capture stops fetching quotes twice, and a stock page no longer polls a closed market",
+      "summary": "Three request-count fixes from the 2026-11-15 audit. None raises the request rate. (1) 'Update Market Lists' and 'Update ISINs' asked Millistream about every row of stock_names.csv that lacked the field, on every click, and remembered nothing: 57,767 and 57,371 requests per click on today's file. They now ask only about instruments on disk, inside the update filter and not confirmed delisted, and remember a clean 'there is none' answer for 30 days. On today's data and settings (Equity + SEK) that is 117 and 569 requests on the first click. (2) The end-of-day OHLC capture ran one full parallel quote sweep and threw the result away before fetching every stock again; the sweep is gone (about 158 requests fewer per trading day). (3) A stock page refreshed its instrument every 30 seconds around the clock, hidden tab and closed market included, about 2,880 requests a day for one tab left open. The timer now skips a hidden tab, and the server skips the fetch when the instrument's market is known to be closed; the Refresh Now button always fetches. The same change fixes the refresh showing the previous cycle's data. RESTART app.py before using the two Settings buttons: until then the server is still the old one, and the Settings page now refuses to start either job on it. The capture change applies from the next engine run. No engine rule changed.",
+      "files": [
+        "app.py",
+        "lib/ohlc_capture.py",
+        "lib/webScrapper.py",
+        "live_signals.py",
+        "web/stock_page.js",
+        "web/settings.html",
+        "CHANGELOG.json"
+      ],
+      "changes": [
+        "app.py _lookup_candidates(): the instruments worth one request each. Scope is what the sweep refreshes: on disk and inside settings update_filter (types and currencies). For lists it is narrowed to Equity whatever the filter says, since only shares sit on a cap tier, First North or Spotlight. Left out, and counted in the result message: instruments that already have the value, confirmed-delisted ones (_dead_skipping), and ones that answered 'none' in the last 30 days.",
+        "app.py _run_lookup(): shared body of both jobs. A found value is stored as before; a clean 'none' is remembered in the new state/lookup_checks.json ({\"list\": {insref: date}, \"isin\": {...}}); a failed request is counted and not remembered, so it is asked again next time. The pause between requests is 0.1 s for both jobs (lists used 0.05 s), so the rate is not raised. The job always clears its running flag, including when it raises, and reports why it stopped.",
+        "app.py _save_lookup_checks(): the memory is written every 50 answers and at the end, and each write re-reads the file under a lock and replaces only its own kind. The two jobs can run at the same time; writing each job's whole start-of-run copy back would have erased the other job's answers, and a restart mid-run would have lost everything learned so far.",
+        "lib/infoScrapper.py fetch_list() (changed in 0.30.1) and lib/webScrapper.py _fetch_isin(): return None when the request failed and '' only when Millistream answered that there is none. Both used to return '' for either, which is why nothing could be remembered.",
+        "app.py POST /update-isins and /update-lists: the running flag is claimed in the handler under _refresh_status_lock before the thread starts. It used to be set inside the worker after stock_names.csv was parsed, so two quick clicks started two runs.",
+        "app.py _isin_status / _list_status carry \"scoped\": true, and web/settings.html lookupJobIsScoped() reads the job status before it POSTs. Pages are read from disk per request but app.py is not reloaded, so right after this update the new page talks to the old server, where either button still asks about every row. A status without the marker makes the page show 'Restart the server first' and send nothing.",
+        "web/settings.html: the two section descriptions state the new scope. Both pollers now finish when the job had nothing to ask (total 0 left the button on 'Updating…' forever) and show the server's own summary for 30 seconds.",
+        "lib/ohlc_capture.py capture_eod_ohlc(): the discarded fetch_quotes_parallel(tradable) call is removed. The parameter stays, optional and unused, so an older caller still works. live_signals.py maybe_capture_eod_ohlc() no longer passes it. The bars are built exactly as before, from one infoScrapper.fetch_quote per stock.",
+        "app.py Handler._refresh(), POST /refresh: with wait=1 (sent by the stock page) the fetch runs in the request and the answer comes when the CSVs are written ({\"ok\": true, \"refreshed\": true|false}). Without it (dashboard, stock search) it still starts a thread and answers at once, so those pages never wait on a slow feed. With auto=1 (the stock page's timer) it answers {\"ok\": true, \"skipped\": reason} without fetching when _auto_refresh_skip_reason() gives a reason. _do_refresh_one() returns True or False.",
+        "app.py _auto_refresh_skip_reason(now, inst_type, currency): SEK Equity and SEK Index follow the engines' calendar, so they are skipped outside a trading day and outside 09:00 to 20 minutes after the session's own close (the feed is 15 minutes behind; 13:00 close on a half-day). No calendar is held for anything else (US indices trade until 22:00 here, Tokyo overnight, SEK warrants and certificates have evening sessions), so those are skipped only on Saturday and Sunday.",
+        "web/stock_page.js refreshData(opts): sends wait=1, plus auto=1 from the timer; an auto refresh returns at once when document.hidden; one refresh at a time (_refreshBusy); no auto refresh sooner than one interval after the last refresh of any kind; the result is dropped if the user switched source or range while it was in flight. The CSV is re-read even when the fetch was skipped, so rows written by the sweep or Update All still reach an open page at no request cost. Status line: 'Updated HH:MM:SS' after a fetch, 'Updated HH:MM:SS. Auto-refresh paused: <reason>.' when skipped, and 'Refresh failed at HH:MM:SS. Showing saved data.' when the server reports the fetch failed or refuses the request (it used to say Updated over stale prices). When a hidden tab becomes visible it refreshes once. STOCK.csv7d is read inside the try, so a page without a 7-day file no longer leaves the button on 'Updating…'. Against a server that has not been restarted the page behaves as it did before."
+      ],
+      "notes": [
+        "Verified without any Millistream call and without writing the repo's state/, ohlc/ or stock_names.csv (fetchers stubbed, write paths redirected to a temp folder). Python, 52 checks: capture writes the same bars with exactly one quote per stock and never calls a passed sweep; the candidate lists against today's data (57,767 -> 117 and 57,371 -> 569, every candidate on disk, in scope, without the value and not delisted); found / none / failed handling, the 30-day memory and its expiry, the two kinds not erasing each other, answers on disk while the job is still running and kept when it is interrupted, a job with nothing to ask, a job that raises; _auto_refresh_skip_reason for a Stockholm share at 08:59, 09:00, 17:49, 17:50, a Saturday, Christmas Day and the 2026-10-30 half-day, a SEK index, a US index at 19:00 and on a Saturday, an Oslo share on a Swedish holiday, a SEK warrant in the evening; POST /refresh with and without wait and auto on a spare port; the scoped marker. Node harnesses, 29 checks: refreshData (hidden tab, wait and auto flags, skipped reply, failed reply, refused request, old-server reply, empty reply, overlapping calls, source and range switched mid-flight, network error, missing 7-day file) and the Settings guard against an old-server and a new-server status. The running, not yet restarted server was asked for its job status (a local GET): it carries no scoped marker, so the page refuses it as intended.",
+        "Reviewed by two independent agents after the tests. They confirmed no caller was missed and that the cross-site guard from 0.30.1 refuses none of the pages' own requests. Six points they raised were fixed before this entry was final: the market-hours skip applied the Stockholm calendar to every instrument (a US index page would have frozen at 17:50); the two jobs could erase each other's memory; the Settings page could start the old unscoped job before a restart; the dashboard and search would have waited on a slow feed; a failed fetch still showed 'Updated'; a skipped tick no longer re-read the file.",
+        "Not changed: 'Update lists' cannot find a tier for an instrument outside the update filter. Widen the filter in Settings to cover more.",
+        "Audit findings closed by 0.30.1 and 0.30.2: the /trades token echo and insref injection, cross-site POSTs, the discarded EOD quote sweep, 'Update lists' request volume, the stock page polling a closed market and reading the CSV before the refresh, and the double start of the two update jobs. Still open from the same audit: see the 2026-11-15 audit report."
+      ]
+    },
+    {
+      "version": "0.30.1",
+      "date": "2026-11-15",
+      "source": "live",
+      "title": "Security: the Millistream token can no longer leak through an error message, and cross-site POSTs are refused",
+      "summary": "First two fixes from the 2026-11-15 audit. (1) GET /trades passed the raw `insref` query value into the Millistream URL and returned str(e) on failure. An insref with a space or control character makes http.client raise InvalidURL, whose message quotes the whole request path, so any device on the LAN could read the token out of the JSON error. /quote, /orderbook, /news, /recommendations and /calendar passed the raw value the same way, and four infoScrapper fetchers returned str(e) too. (2) do_POST never looked at where a request came from, so a page on any website open in a browser on the Mac could queue a sell, save settings or start a sweep with a plain no-preflight POST, without being on the LAN. Both are closed. Needs an app.py restart to take effect; no engine rule changed. If an untrusted device has ever been on the network, consider replacing the token.",
+      "files": [
+        "app.py",
+        "lib/env_loader.py",
+        "lib/tradesScrapper.py",
+        "lib/infoScrapper.py",
+        "lib/newsScrapper.py",
+        "CHANGELOG.json"
+      ],
+      "changes": [
+        "app.py Handler._insref_arg(): the six GET routes that splice insref into a Millistream URL (/recommendations, /quote, /orderbook, /news, /calendar, /trades) now validate it once before any fetcher runs: ASCII digits only, at most 12. Anything else answers 400 {\"error\": \"bad insref\"}. A missing insref keeps its old answers ({\"error\": \"missing insref\"}, and {\"events\": []} for /calendar). /trades also clamps `limit` to 1..1000. The one-route _recommendations() helper is gone; the six routes share one branch.",
+        "lib/env_loader.py scrub(): returns a string with the token replaced by <token>. Used on every error string that can reach a browser or a state file: tradesScrapper.fetch_trades, infoScrapper fetch_quote / fetch_recommendations / fetch_orderbook / fetch_history, newsScrapper.news_window_summary (its error is stored on the position as the shadow news label), and app.py _calendar_events.",
+        "lib/tradesScrapper.py fetch_trades(): int() on insref and limit before the URL is built, {\"error\": \"bad insref\"} otherwise, so the fetcher is safe even when called without the handler in front of it.",
+        "app.py Handler._cross_site(), checked first thing in do_POST: a POST is refused with 403 {\"ok\": false, \"error\": \"cross-site request refused\"} when Sec-Fetch-Site says cross-site, when Origin is `null` (sandboxed frame, file:// page), or when the host:port in Origin (Referer where Origin is absent) differs from the Host header. The app's own pages always send an Origin equal to the Host they were loaded from. A request with none of those headers (curl, scripts/) is still allowed: the server is LAN-only by design and has no login.",
+        "lib/infoScrapper.py fetch_list(): returns None when the request itself failed and '' only when Millistream answered and the stock is on no canonical list. Nothing depends on the difference yet; the Update lists change that follows uses it."
+      ],
+      "notes": [
+        "Verified on a spare port (8799) with every Millistream fetcher stubbed, 51 checks: bad insrefs (space, %26, newline, letters, minus sign, non-ASCII digits, 13 digits) all answer 400 with no fetcher called and no token in the body; valid insrefs reach the right fetcher; the limit clamp; cross-site, other-port, Origin null and foreign-Referer POSTs get 403; same-origin and header-less POSTs pass; GETs are unaffected. The test also reproduces the original InvalidURL and confirms its text contains the token before scrub() and not after. :8765 was not touched.",
+        "Not covered: DNS rebinding (an attacker's own hostname resolving to this machine makes Origin equal Host). That needs a Host allow-list, which could lock the owner out of an unusual hostname, so it was left for a separate decision.",
+        "Behind a reverse proxy that rewrites the Host header, same-origin POSTs would be refused. Not the current setup (the pages are opened by IP or localhost on port 8765)."
+      ]
+    },
     {
       "version": "0.30.0",
       "date": "2026-11-05",

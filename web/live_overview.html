@@ -222,9 +222,20 @@
         tickerPaths = Object.assign({},
           sig.ticker_paths || {}, pat.ticker_paths || {}, crs.ticker_paths || {},
           (brk && brk.ticker_paths) || {});
+        // One fee note for the page: the wallets' own costs blocks added up.
+        const cs = [sig, pat, crs, brk].map(w => w && w.costs).filter(Boolean);
+        const add = k => cs.reduce((s, c) => s + (Number(c[k]) || 0), 0);
+        applyCosts(cs.length ? { costs: {
+          rate: cs[0].rate, estimated_sek: add('estimated_sek'),
+          estimated_trades: add('estimated_trades'), estimated_open: add('estimated_open'),
+          cash_booked: add('cash_booked'),
+        } } : null);
         render({ signals: sig, patterns: pat, cross: crs, breakout: brk });
+        const runs = [sig, pat, crs, brk].map(w => w && w.last_run).filter(Boolean).sort();
+        markRefresh(true, runs.length ? runs[runs.length - 1] : null);
       } catch (e) {
         console.error('refresh failed', e);
+        markRefresh(false);
       }
     }
 

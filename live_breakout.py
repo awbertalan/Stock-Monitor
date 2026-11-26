@@ -43,7 +43,8 @@ DESIGN
     limit-fill cap is right for a target that was live all along, and wrong for
     one that had been switched off. Modelling that day as a +10% fill took the
     backtest from ~13% CAGR to ~5%. See arm_targets().
-  · Sizing: 20 equal slots — target = equity / SLOTS, floor half a slot.
+  · Sizing: 40 equal slots (20 in brk-1, until 2026-11-25) — target =
+    equity / SLOTS, floor half a slot.
   · Gates applied: own-book company-stem dedupe (no Volvo A + Volvo B), the
     shared 5%-of-volume liquidity cap, cash, slots. Gates deliberately NOT
     applied, because the backtest had none of them: no Friday rule, no
@@ -101,7 +102,10 @@ FORCE_SELL_PATH  = os.path.join(STATE_DIR, "live_breakout_force_sell.json")
 SIGNALS_STATE_PATH = os.path.join(STATE_DIR, "live_portfolio.json")
 
 WALLET_START   = 1_000_000.0
-SLOTS          = 20      # equal weight: each position targets equity / SLOTS
+# Equal weight: each position targets equity / SLOTS. 20 in brk-1 (backtested);
+# 40 from brk-2 (2026-11-25, owner decision) when the wallet went 1M -> 2M, so a
+# fill stays ~50k instead of doubling and the new cash has slots to go into.
+SLOTS          = 40
 POS_FLOOR_FRAC = 0.5     # skip a fill smaller than half a slot (backtest rule)
 
 UNIVERSE_SIZE   = 150    # top-N by turnover; on the top 50 alone the edge is gone
@@ -164,6 +168,7 @@ def load_state():
 
 
 def save_state(state):
+    state["slots"] = SLOTS     # the page reads this rather than hardcoding a count
     ec.save_state(STATE_PATH, state, in_session=L.is_market_open())
 
 
@@ -649,6 +654,7 @@ def build_watchlist(state, today, now_local_ts):
                           if as_of else None),
         "near_pct":      WATCH_NEAR_PCT,
         "free_slots":    free,
+        "slots":         SLOTS,
         "universe":      meta["size"],
         "blocked_recent": blocked_recent,
         "rows":          rows,
@@ -683,7 +689,8 @@ def enter(state, candidates, live, today, now_local_ts):
         if why is None:
             lq = live.get(tk) or {}
             price = lq.get("last")
-            liq = ec.liquidity_verdict(c["insref"], price, lq)
+            # enter() only runs in the close-confirmed pass: the day's volume is final.
+            liq = ec.liquidity_verdict(c["insref"], price, lq, session_complete=True)
             cap, why = ec.apply_liquidity_cap(liq, target, floor)
         if why is None:
             shares, cost = ec.position_size(state["cash"], price, target, cap, floor)
@@ -699,7 +706,8 @@ def enter(state, candidates, live, today, now_local_ts):
         sl_price = round(price * (1 + SL_PCT), 4)
         tp_from  = L.add_trading_days(today, TP_FROM_SESSIONS)
         exit_by  = L.add_trading_days(today, MAX_HOLD_SESSIONS)
-        state["cash"] -= cost
+        fee = ec.courtage(cost)      # broker fee on the buy, see engine_common
+        state["cash"] -= cost + fee
         state["positions"][tk] = {
             "insref":           c["insref"],
             "entry_price":      price,
@@ -712,6 +720,7 @@ def enter(state, candidates, live, today, now_local_ts):
             "sl":               sl_price,
             "target_exit_date": exit_by.isoformat(),
             "cost_sek":         cost,
+            "entry_fee_sek":    fee,
             "signal_info": {
                 "entry_tag":     "breakout",
                 "conviction":    "normal",
@@ -855,6 +864,13 @@ def main():
                                              engine=ENGINE_KEY)
         finally:
             restore_targets(state, today, live, saved)
+        # Wallet first, queue second, as live_signals does since 0.23.0. The rest of
+        # this run takes a while before its final save; if anything in it raised,
+        # the sells booked just now were lost while the "Sell now" requests they
+        # answered had already left the queue, and the atexit push still announced
+        # them. Saving here makes a booked sell permanent before anything else runs.
+        if closed_now:
+            save_state(state)       # after restore_targets: real targets on disk
         # reconcile, not consume: a "Sell now" queued against a position this
         # very tick closed at TP/SL/TIMEOUT is pruned (and named), instead of
         # staying armed to market-sell the next position opened in that name.

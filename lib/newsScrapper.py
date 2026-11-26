@@ -262,4 +262,4 @@ def news_window_summary(insref, start_local, end_local, max_headlines=5, timeout
                           for u, item in hits[:max_headlines]],
         }
     except Exception as e:
-        return {"error": str(e)[:200], "outage": True}
+        return {"error": env_loader.scrub(e)[:200], "outage": True}

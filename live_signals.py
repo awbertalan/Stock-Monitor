@@ -164,14 +164,37 @@ SL_PCT        = -0.010  # -1.0% — RESTORED 2026-08-24 to the backtested value.
                         # against loss size. It is not a lever; TP and
                         # DOD_THRESHOLD are.
 MAX_HOLD_DAYS = 7
-# How far BELOW the stop a stop-out may be booked. min(cur_price, sl) is the
-# honest rule across an overnight gap, but the engine only samples every 3 min
-# and cur_price is the raw `last` trade of a possibly thin Nordic name: an odd
-# lot or a print at a stale bid would otherwise be booked as the exit price of
-# the most frequent exit in this book. Wider than any plausible gap on a name
-# this engine will size into, tight enough that a bad tick cannot invent a
-# five-figure loss. Applied in apply_exit_checks.
+# How far BELOW its reference price a stop-out may be booked. The engine only
+# samples every 3 min and cur_price is the raw `last` trade of a possibly thin
+# Nordic name: an odd lot or a print at a stale bid would otherwise be booked
+# as the exit price of the most frequent exit in this book. Tight enough that
+# a bad tick cannot invent a five-figure loss.
+#
+# The reference is the stop itself, EXCEPT on a gap: when the session opened at
+# or below the stop of a position carried in from an earlier day, the stop
+# price never traded and the reference is that opening price (sig-13). Until
+# then the floor was always measured from the stop, which on a gap deeper than
+# 4% booked a price above anything the stock had traded so far that day:
+# BioArctic B opened 2026-11-03 at 286.60 against a 307.10 stop and was booked
+# out at 294.81 while trading around 290. Applied in apply_exit_checks.
 MAX_SL_SLIP   = 0.04
+# When the opening price in a quote may be used as that reference. Two guards
+# (review of 2026-11-16):
+#   · The quote carries no date. Until the 15-minute-delayed feed has reached
+#     today's session its `openprice` is still the PREVIOUS session's open,
+#     which can lie below the stop of a position opened later that day. The
+#     lag probe says which session the feed is on; without a probe in this
+#     process the open is trusted from GAP_OPEN_TRUST_MIN, the same minute
+#     live_breakout waits for. See session_open_is_todays().
+#   · One bad opening print must not price a whole position. An open more
+#     than GAP_OPEN_MAX_BELOW under the price the engine sees now is not
+#     believed, and the stop-out is booked by the ordinary rule.
+GAP_OPEN_TRUST_MIN = 9 * 60 + 20
+GAP_OPEN_MAX_BELOW = 0.20
+# Trade time of the newest print the lag probe has seen in THIS process, or
+# None. The other three engines run in the same process after this one, so
+# apply_exit_checks can use it for them too.
+_PROBE_TRADE_DT = None
 COOLDOWN_DAYS = 1       # block re-entry on a ticker for N trading days after an SL exit only (was 7, reduced 2026-06-13 to same-day-only block — re-enter next trading day)
 # Block a name already held in the Patterns or Cross wallet, collapsed to the
 # company stem. 2026-08-24 closed with Electrolux B here and Electrolux A in
@@ -263,6 +286,19 @@ CLOSE_SETTLE_TOLERANCE = timedelta(minutes=5)
 # they are booked as STALE at the real market price and excluded from win-rate
 # stats. Grace is generous enough to absorb a long weekend plus a holiday.
 STALE_EXIT_GRACE_DAYS = 4
+# Daily-bar capture: share of the large-cap universe that must have today's
+# bar before the day is stamped, and how many runs may try (see
+# maybe_capture_eod_ohlc).
+OHLC_MIN_COVERAGE = 0.90
+OHLC_MAX_ATTEMPTS = 3
+# A held name with no real quote for this many trading sessions (delisted, or
+# halted for a long time) is listed in state['unquoted_positions'], shown on
+# the health banner, and its 'Sell now' books the last real price seen, marked
+# unmanaged and left out of the win rate. It is never sold automatically
+# (owner decision 2026-11-16). Until then every exit, the user's Sell now
+# included, waited for a live price, so such a position held its slot at
+# the entry value for good.
+NO_QUOTE_FLAG_SESSIONS = 3
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -557,6 +593,8 @@ def probe_data_lag():
     except (KeyError, ValueError) as e:
         return {"trade_dt": None, "lag_seconds": None, "ticker": LAG_PROBE_NAME, "error": str(e)}
 
+    global _PROBE_TRADE_DT
+    _PROBE_TRADE_DT = trade_dt
     now_local = datetime.now()
     lag = (now_local - trade_dt).total_seconds()
     return {
@@ -901,6 +939,10 @@ def get_live(insref):
             "bid":     q.get("bidprice"),
             "ask":     q.get("askprice"),
             "diffprc": q.get("diff1dprc"),
+            # The session's opening price. apply_exit_checks needs it to tell a
+            # stop the stock gapped through from one breached mid-session. Same
+            # quote as the fields above, so it costs no extra request.
+            "open":    q.get("openprice"),
             # Day's cumulative share volume — the liquidity gate's fallback when
             # a ticker has no captured OHLC history. Already requested by
             # infoScrapper's _QUOTE_FIELDS, so this is free.
@@ -908,6 +950,16 @@ def get_live(insref):
             "ok":      True,
         }
     return {"ok": False, "err": (q.get("error") if isinstance(q, dict) else "unknown")}
+
+
+def quote_is_live(lq):
+    """True for a quote this run actually received. False for none at all
+    and for the two stand-ins the engines substitute when a request fails:
+    'csv-fallback' (the last close saved in the price file) and 'stale'
+    (the entry price, or a quote the sanitiser rejected). A stand-in may
+    feed a scan or a display, never a fill."""
+    return (isinstance(lq, dict) and lq.get("last") is not None
+            and lq.get("source") not in ("csv-fallback", "stale"))
 
 
 def fetch_live_parallel(tickers):
@@ -939,6 +991,27 @@ def hold_duration(entry_ts, exit_ts):
     return f"{sec}s"
 
 
+def session_open_is_todays(today, now_local_ts):
+    """Can the `open` in a quote fetched now be TODAY's opening price?
+
+    Yes once the feed is on today's session. The lag probe is the evidence
+    when this process has one (live_signals probes on every market-hours
+    tick, before any engine books an exit). Without it, e.g. an engine run
+    on its own, the clock decides: a trading day, at or after
+    GAP_OPEN_TRUST_MIN. Before that the gap rule simply does not apply and
+    a stop-out is booked the way it was before sig-13."""
+    if _PROBE_TRADE_DT is not None:
+        return _PROBE_TRADE_DT.date() == today
+    try:
+        now = datetime.fromisoformat(str(now_local_ts))
+    except (TypeError, ValueError):
+        return False
+    if now.tzinfo is not None:
+        now = now.astimezone().replace(tzinfo=None)
+    return (now.date() == today and is_trading_day(today)
+            and now.hour * 60 + now.minute >= GAP_OPEN_TRUST_MIN)
+
+
 def apply_exit_checks(state, today, now_local_ts, live, force_sells=None,
                       engine="signals"):
     """Close any open positions whose current live price triggered TP/SL/timeout.
@@ -958,14 +1031,37 @@ def apply_exit_checks(state, today, now_local_ts, live, force_sells=None,
         force_sells = set()
     closed_now = []
     deferred_sells = []          # queued MANUAL exits this run could not fill
+    unquoted = []                # held names without a real quote for a while
+    open_is_todays = session_open_is_todays(today, now_local_ts)
     for tk in list(state["positions"].keys()):
         pos = state["positions"][tk]
         lq = live.get(tk, {})
         cur_price = lq.get("last")
+        noquote_sale = None
         # csv-fallback / stale = the live fetch failed and we substituted a
         # synthetic price (last CSV row or entry price). Never trigger price-
         # based exits on a non-live quote — wait for the next good run.
         if cur_price is None or lq.get("source") in ("csv-fallback", "stale"):
+            # How long has this name been without a real quote? Counted from
+            # the last run that had one (pos['last_quote']), or from the entry
+            # for a position that has never had one since.
+            seen = pos.get("last_quote") if isinstance(pos.get("last_quote"), dict) else {}
+            seen_date = seen.get("date") or pos.get("entry_date")
+            seen_price = seen.get("price") or pos.get("entry_price")
+            try:
+                gap = trading_days_between(seen_date, today) if seen_date else 0
+            except (TypeError, ValueError):
+                gap = 0
+            if gap >= NO_QUOTE_FLAG_SESSIONS:
+                unquoted.append({"ticker": tk, "sessions": gap, "since": seen_date,
+                                 "last_price": seen_price, "ts": now_local_ts})
+                if tk in force_sells and isinstance(seen_price, (int, float)) and seen_price > 0:
+                    noquote_sale = {"sessions": gap, "since": seen_date}
+                    print(f"   MANUAL sell for {tk}: no quote for {gap} sessions — booked "
+                          f"at the last real price {seen_price} ({seen_date}), unmanaged")
+        if noquote_sale is not None:
+            cur_price = seen_price
+        elif cur_price is None or lq.get("source") in ("csv-fallback", "stale"):
             # MANUAL is not price-triggered, but it still needs a real price to
             # fill at, so it is DEFERRED — and said out loud. This guard sat
             # ABOVE the force_sells branch, so a position whose quote fetch kept
@@ -981,6 +1077,10 @@ def apply_exit_checks(state, today, now_local_ts, live, force_sells=None,
                 deferred_sells.append({"ticker": tk, "reason": why,
                                        "source": lq.get("source"), "ts": now_local_ts})
             continue
+        else:
+            # A real quote: remembered, so a later run that has none knows how
+            # long it has been and which price it last saw.
+            pos["last_quote"] = {"price": cur_price, "date": today.isoformat()}
         target_date = (datetime.fromisoformat(pos["target_exit_date"]).date()
                        if isinstance(pos["target_exit_date"], str)
                        else pos["target_exit_date"])
@@ -1023,15 +1123,60 @@ def apply_exit_checks(state, today, now_local_ts, live, force_sells=None,
             # where cur_price is a raw single print 0-3 min after the breach,
             # not an opening auction — one odd lot must not book a -7% exit
             # against a -1% stop and freeze it in closed_trades.
-            fill_price = max(min(cur_price, pos["sl"]),
-                             pos["sl"] * (1 - MAX_SL_SLIP))
+            #
+            # On a gap the floor is measured from the OPEN, not from the stop
+            # (sig-13). If the session opened at or below the stop of a
+            # position carried in from an earlier day, the stop price never
+            # traded today: a resting stop order would have sold into that
+            # opening auction. The fill can then be no better than the open,
+            # and no better than what the engine sees now. Measuring the floor
+            # from the stop instead booked a price above the whole opening
+            # range on any gap deeper than MAX_SL_SLIP. A position opened today
+            # cannot have been gapped through, whatever the session's open was.
+            day_open = lq.get("open")
+            open_known = (isinstance(day_open, (int, float))
+                          and not isinstance(day_open, bool) and day_open > 0)
+            gapped = (open_known and day_open <= pos["sl"]
+                      and str(pos.get("entry_date") or "") < today.isoformat())
+            # An open that would count as a gap but cannot be trusted — see
+            # GAP_OPEN_TRUST_MIN / GAP_OPEN_MAX_BELOW. Booked by the ordinary
+            # rule instead, and the reason is kept on the trade.
+            open_refused = None
+            if gapped and not open_is_todays:
+                open_refused = "the feed may still be on the previous session"
+            elif gapped and day_open < cur_price * (1 - GAP_OPEN_MAX_BELOW):
+                open_refused = (f"more than {GAP_OPEN_MAX_BELOW * 100:.0f}% under "
+                                f"the price seen")
+            if open_refused:
+                gapped = False
+            ref_price = day_open if gapped else pos["sl"]
+            fill_price = max(min(cur_price, ref_price),
+                             ref_price * (1 - MAX_SL_SLIP))
+            # How this stop-out was priced, kept on the trade so a later audit
+            # can tell a real stop from a gap and from a floored bad tick.
+            sl_fill = {"seen":   cur_price,
+                       "open":   day_open if open_known else None,
+                       "gap":    gapped,
+                       "capped": fill_price > cur_price}
+            if open_refused:
+                sl_fill["open_refused"] = open_refused
         elif today >= target_date:
             exit_reason = "TIMEOUT"
 
         if exit_reason:
             proceeds = pos["shares"] * fill_price
-            pnl = proceeds - pos["shares"] * pos["entry_price"]
-            state["cash"] += proceeds
+            basis = pos["shares"] * pos["entry_price"]
+            gross_pnl = proceeds - basis
+            gross_ret = fill_price / pos["entry_price"] - 1.0
+            # Broker fee (engine_common.COURTAGE_RATE). A position carries
+            # entry_fee_sek only if it was opened under the cost model, and
+            # only those pay a fee on the way out. One opened before it is
+            # booked exactly as it always was, so no trade is half-costed.
+            costed = "entry_fee_sek" in pos
+            exit_fee = ec.courtage(proceeds) if costed else 0.0
+            fee = (float(pos.get("entry_fee_sek") or 0.0) + exit_fee) if costed else 0.0
+            pnl = gross_pnl - fee
+            state["cash"] += proceeds - exit_fee
             closed = {
                 "ticker":      tk,
                 "entry_date":  pos["entry_date"],
@@ -1042,9 +1187,9 @@ def apply_exit_checks(state, today, now_local_ts, live, force_sells=None,
                 "exit_price":  fill_price,
                 "shares":      pos["shares"],
                 "pnl_sek":     pnl,
-                "ret_pct":     fill_price / pos["entry_price"] - 1.0,
+                "ret_pct":     (gross_ret - fee / basis) if (costed and basis) else gross_ret,
                 "reason":      exit_reason,
-                "unmanaged":   exit_reason == "STALE",
+                "unmanaged":   exit_reason == "STALE" or noquote_sale is not None,
                 "days_past_target": days_past if exit_reason == "STALE" else None,
                 "entry_tag":   (pos.get("signal_info") or {}).get("entry_tag", "standard"),
                 "conviction":  (pos.get("signal_info") or {}).get("conviction", "normal"),
@@ -1056,6 +1201,16 @@ def apply_exit_checks(state, today, now_local_ts, live, force_sells=None,
                 "strategy_version": pos.get("strategy_version"),
                 "version_source":   pos.get("version_source"),
             }
+            if exit_reason == "SL":
+                closed["sl_fill"] = sl_fill
+            if noquote_sale is not None:
+                closed["no_quote"] = noquote_sale
+            if costed:
+                # pnl_sek / ret_pct above are after fees; these keep the
+                # before-costs figures and the fee itself (buy + sell).
+                closed["fee_sek"] = round(fee, 2)
+                closed["gross_pnl_sek"] = gross_pnl
+                closed["gross_ret_pct"] = gross_ret
             state["closed_trades"].append(closed)
             closed_now.append(closed)
             del state["positions"][tk]
@@ -1067,6 +1222,7 @@ def apply_exit_checks(state, today, now_local_ts, live, force_sells=None,
     # Always rewritten (empty included) so a cleared block cannot linger on the
     # page under a fresh timestamp — the stale-behind-a-fresh-clock trap.
     state["force_sell_blocked"] = deferred_sells
+    state["unquoted_positions"] = unquoted
     return closed_now
 
 
@@ -1125,11 +1281,31 @@ def maybe_capture_eod_ohlc(state, today):
         print(f" OHLC capture: {why}; retry next run")
         return
 
+    # Coverage before stamping (audit 2026-11-15). The date used to be stamped
+    # whatever the count, so a network blip left permanent holes reported as
+    # a clean run. Below OHLC_MIN_COVERAGE the missing stocks, and only those,
+    # are retried on the next ticks; after OHLC_MAX_ATTEMPTS the day is stamped
+    # with what there is, so the entry passes that wait on this date (Signals,
+    # Cross, Breakout) are held at most a few minutes.
+    att = state.get("ohlc_capture_attempts")
+    att = att if isinstance(att, dict) and att.get("date") == today.isoformat() \
+        else {"date": today.isoformat(), "n": 0}
+    att["n"] += 1
+    state["ohlc_capture_attempts"] = att
     primary, _ = build_universe()
-    n_ohlc = ohlc_capture.capture_eod_ohlc(today, primary, fetch_live_parallel)
+    n_ohlc = ohlc_capture.capture_eod_ohlc(today, primary, skip_done=att["n"] > 1)
+    coverage = n_ohlc / len(primary) if primary else 1.0
+    if coverage < OHLC_MIN_COVERAGE and att["n"] < OHLC_MAX_ATTEMPTS:
+        print(f" OHLC capture: only {n_ohlc} of {len(primary)} bars for {today.isoformat()} "
+              f"(attempt {att['n']} of {OHLC_MAX_ATTEMPTS}); the missing ones are retried next run")
+        save_state(state)
+        return
     state["last_ohlc_capture_date"] = today.isoformat()
     state["ohlc_bars_total"] = n_ohlc
-    print(f" OHLC capture: wrote {n_ohlc} bars for {today.isoformat()} → ./ohlc/")
+    state["ohlc_capture_coverage"] = {"date": today.isoformat(), "bars": n_ohlc,
+                                     "universe": len(primary), "attempts": att["n"]}
+    print(f" OHLC capture: {n_ohlc} of {len(primary)} bars on file for {today.isoformat()} "
+          f"after {att['n']} attempt(s) → ./ohlc/")
     save_state(state)
 
 
@@ -1629,6 +1805,14 @@ def main():
         if state["cash"] < POS_MIN:
             skipped_signals.append({"ticker": name, "skipped": f"low cash {state['cash']:.0f}"})
             continue
+        if not quote_is_live(lq):
+            # This name's quote request failed this run and the scan ran on
+            # the close saved in its price file (logged above as "scan only").
+            # That is yesterday's close or a provisional mid-session row, not
+            # a price anyone could have traded at now. Audit 2026-11-15.
+            skipped_signals.append({"ticker": name,
+                                    "skipped": "no live quote — scanned on the saved close only"})
+            continue
         # sig-9: the close-confirmed pass fills at the confirmed CLOSE, not the
         # ask. After 17:30 the ask is a stale end-of-session quote that can sit
         # well away from where the stock actually settled — the first dry run of
@@ -1649,7 +1833,8 @@ def main():
         # Liquidity gate: a fill is only credible as a small slice of what the
         # name actually trades. Caps the position rather than only rejecting it,
         # so a mid-liquidity ticker can still take a smaller size.
-        liq = ec.liquidity_verdict(t["insref"], entry_price, lq)
+        liq = ec.liquidity_verdict(t["insref"], entry_price, lq,
+                                   session_complete=close_entry_pass)
         cap, liq_skip = ec.apply_liquidity_cap(liq, cap, POS_MIN)
         if liq_skip:
             skipped_signals.append({"ticker": name, "skipped": liq_skip})
@@ -1689,7 +1874,8 @@ def main():
         tp_price = round(entry_price * (1 + TP_PCT), 4)
         sl_price = round(entry_price * (1 + SL_PCT), 4)
         exit_by  = add_trading_days(today, MAX_HOLD_DAYS)
-        state["cash"] -= cost
+        fee = ec.courtage(cost)      # broker fee on the buy, see engine_common
+        state["cash"] -= cost + fee
         state["positions"][name] = {
             "insref":           t["insref"],
             "entry_price":      entry_price,
@@ -1700,6 +1886,7 @@ def main():
             "sl":               sl_price,
             "target_exit_date": exit_by.isoformat(),
             "cost_sek":         cost,
+            "entry_fee_sek":    fee,
             "signal_info":      entry_info,
             # "close" = filled at the confirmed official close by the sig-9
             # post-close pass; "auto" was the sig-6..sig-8 intraday ask fill.
@@ -1742,15 +1929,22 @@ def main():
             q = get_live(o["insref"])         # ticker not in scanned universe — fetch on demand
             if q.get("ok"):
                 lq = q
-        market = lq.get("last") if lq else None
+        # A stand-in price is not a market: a limit order never fills against
+        # the saved close (see quote_is_live).
+        market = lq.get("last") if quote_is_live(lq) else None
         if market is None:
             continue                          # no price yet — leave the order pending
         limit_price = o.get("limit_price")
-        if not isinstance(limit_price, (int, float)) or limit_price <= 0:
+        if not isinstance(limit_price, (int, float)) or not (0 < limit_price < float("inf")):
             orders_to_remove.add(tk)          # malformed — drop
             continue
         if market > limit_price:
             continue                          # limit not reached — stay pending
+        # A limit buy fills at the limit or better: at the market when the
+        # market is already below it. Booking the limit itself let a typo
+        # (1000 for 100) book a price far above anything that traded.
+        order_limit = limit_price
+        limit_price = min(limit_price, market)
         stem = company_stem(tk)
         if stem in held_stems:
             orders_to_remove.add(tk)          # took a sibling share class — cancel
@@ -1774,7 +1968,7 @@ def main():
         conviction = info.get("conviction", "normal")
         target, cap = CONVICTION_SIZING.get(conviction, CONVICTION_SIZING["normal"])
         liq = ec.liquidity_verdict(o.get("insref") or (lq.get("insref") if lq else None),
-                                   limit_price, lq)
+                                   limit_price, lq, session_complete=close_entry_pass)
         cap, liq_skip = ec.apply_liquidity_cap(liq, cap, POS_MIN)
         if liq_skip:
             orders_to_remove.add(tk)          # too thin to fill at any size we'd hold
@@ -1787,7 +1981,8 @@ def main():
         tp_price = round(limit_price * (1 + TP_PCT), 4)
         sl_price = round(limit_price * (1 + SL_PCT), 4)
         exit_by  = add_trading_days(today, MAX_HOLD_DAYS)
-        state["cash"] -= cost
+        fee = ec.courtage(cost)      # broker fee on the buy, see engine_common
+        state["cash"] -= cost + fee
         state["positions"][tk] = {
             "insref":           o.get("insref") or (lq.get("insref") if lq else None),
             "entry_price":      limit_price,
@@ -1798,6 +1993,7 @@ def main():
             "sl":               sl_price,
             "target_exit_date": exit_by.isoformat(),
             "cost_sek":         cost,
+            "entry_fee_sek":    fee,
             "signal_info":      info,
             "fill_type":        "limit",
             # Which build + which strategy generation opened this trade. The
@@ -1812,7 +2008,7 @@ def main():
         if o.get("forced"):
             consumed_force_entries.add(tk)
         filled_now.append({
-            "ticker":  tk, "entry": limit_price, "limit": limit_price, "market": market,
+            "ticker":  tk, "entry": limit_price, "limit": order_limit, "market": market,
             "tp": tp_price, "sl": sl_price, "shares": shares, "cost": cost,
             "exit_by": exit_by.isoformat(), "info": info,
         })
@@ -2155,7 +2351,85 @@ def main():
         refresh_event_calendar()
 
 
+ENGINE_LOCK_PATH = os.path.join(STATE_DIR, ".engines.lock")
+
+
+def acquire_engine_lock(path=ENGINE_LOCK_PATH):
+    """One engine run at a time (audit 2026-11-15).
+
+    launchd never starts this job twice at once, but POST /live-run in
+    app.py (or a run started by hand) did, and two runs then read, change
+    and rewrite the same wallet files at the same time. Returns the locked
+    file, which must stay open for the life of the process (closing it, or
+    the process ending, releases the lock, so it can never go stale), or
+    None when another run holds it. Fails open: if the lock itself cannot
+    be taken for any other reason the run goes ahead, since a missing lock
+    must never stop the engines."""
+    import fcntl
+    try:
+        fh = open(path, "a")
+    except OSError as e:
+        print(f" engine lock unavailable ({e}); running without it")
+        return True
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return None
+    except OSError as e:
+        fh.close()
+        print(f" engine lock unavailable ({e}); running without it")
+        return True
+    return fh
+
+
+ENGINE_CRASHES_PATH = os.path.join(STATE_DIR, "engine_crashes.json")
+
+
+def note_engine_outcome(engine, exc=None):
+    """Record an engine run that failed part-way (exc given), or clear the
+    record after a clean run (exc None), in state/engine_crashes.json.
+
+    A failure after the sales left no trace the pages could see: the sales
+    are saved first, so the wallet's last_run kept moving and /live-health
+    read ok while the scan, the buys and the page data had stopped (audit
+    2026-11-15). app.py shows this file as a health row. Consecutive
+    failures are counted, with the time of the first. Never raises: a
+    record that cannot be written must not take an engine down with it."""
+    try:
+        path = ENGINE_CRASHES_PATH
+        data = ec.read_json(path, {})
+        if not isinstance(data, dict):
+            data = {}
+        if exc is None:
+            if engine not in data:
+                return                  # the normal case: nothing to write
+            data.pop(engine)
+        else:
+            import traceback as _tb
+            frames = _tb.extract_tb(exc.__traceback__) if exc.__traceback__ else []
+            where = (f"{os.path.basename(frames[-1].filename)}:{frames[-1].lineno}"
+                     if frames else None)
+            prev = data.get(engine) if isinstance(data.get(engine), dict) else {}
+            now = datetime.now().replace(microsecond=0).isoformat()
+            data[engine] = {
+                "ts":    now,
+                "since": prev.get("since") or now,
+                "count": (prev.get("count") or 0) + 1,
+                "error": env_loader.scrub(f"{type(exc).__name__}: {exc}")[:300],
+                "where": where,
+            }
+        ec.write_json_atomic(path, data, ensure_ascii=False, indent=1)
+    except Exception as e:                         # noqa: BLE001
+        print(f" could not update the {engine} crash record: {e!r}")
+
+
 if __name__ == "__main__":
+    _ENGINE_LOCK = acquire_engine_lock()
+    if _ENGINE_LOCK is None:
+        print(f"\n[{datetime.now():%Y-%m-%d %H:%M:%S}] another engine run is still in "
+              f"progress (state/.engines.lock is held) — skipping this one")
+        sys.exit(0)
     # main() was called bare. Any exception escaping it killed the process
     # BEFORE the two chained engines below ever ran — and the only LaunchAgent
     # on this machine is this one, so Patterns and Cross exist only as these
@@ -2166,10 +2440,13 @@ if __name__ == "__main__":
     # two dependents already had.
     try:
         main()
-    except Exception:
+    except Exception as _e:
         import traceback
         print("\n[live_signals crash]")
         traceback.print_exc()
+        note_engine_outcome("signals", _e)
+    else:
+        note_engine_outcome("signals")
     # After the mean-reversion engine finishes its 3-min cycle, run the
     # candlestick-pattern engine in the same process. Wrapped in try/except so
     # a bug in the newer patterns engine never breaks the validated live_signals
@@ -2181,6 +2458,9 @@ if __name__ == "__main__":
         import traceback
         print("\n[live_patterns crash]")
         traceback.print_exc()
+        note_engine_outcome("patterns", e)
+    else:
+        note_engine_outcome("patterns")
     # Cross engine runs LAST so it can read the fresh recent_pattern_fires
     # the patterns engine just wrote.
     try:
@@ -2190,6 +2470,9 @@ if __name__ == "__main__":
         import traceback
         print("\n[live_cross crash]")
         traceback.print_exc()
+        note_engine_outcome("cross", e)
+    else:
+        note_engine_outcome("cross")
     # Breakout engine (2026-10-26) runs after Cross. It reads no other wallet's
     # positions — exempt from the cross-wallet dedupe both ways, see
     # engine_common.WALLET_FILES — only Signals' last_ohlc_capture_date as its
@@ -2201,3 +2484,6 @@ if __name__ == "__main__":
         import traceback
         print("\n[live_breakout crash]")
         traceback.print_exc()
+        note_engine_outcome("breakout", e)
+    else:
+        note_engine_outcome("breakout")

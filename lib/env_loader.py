@@ -19,3 +19,16 @@ def load_env():
                 continue
             k, v = line.split('=', 1)
             os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def scrub(text):
+    """`text` as a string with the Millistream token removed. Use it on anything
+    that leaves the process: an HTTP response, a state file a page renders.
+
+    urllib's own errors do not quote the URL, but http.client's InvalidURL does:
+    its message is the whole request path, token included. The fetchers used to
+    hand `str(e)` straight back to the browser, so one malformed `insref` on
+    /trades returned the token to whoever asked."""
+    s = str(text)
+    token = os.environ.get("MILLISTREAM_TOKEN") or ""
+    return s.replace(token, "<token>") if len(token) >= 8 else s

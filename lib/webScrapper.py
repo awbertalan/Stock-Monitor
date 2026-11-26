@@ -72,23 +72,37 @@ def _names_file_lock(timeout=30.0):
 
 
 def _fetch_isin(insref):
-    """Fetch ISIN for a given insref from Millistream quote endpoint. Returns "" if not found."""
+    """ISIN for an insref from the Millistream quote endpoint.
+
+    Returns the ISIN, "" when Millistream answered and has none, and None when
+    the request itself failed (network, timeout, HTTP error, unparseable or
+    non-list body). The caller remembers a "" so the same instrument is not
+    asked again on every click, and must not remember a None."""
     try:
         insref = int(insref)
         url = f"{_BASE}?cmd=quote&fields=isin&filetype=json&token={TOKEN}&insref={insref}&lang=sv"
         raw = urlopen(url, timeout=8).read().decode("utf-8")
         data = json.loads(raw)
-        if data and isinstance(data, list) and len(data) > 0:
-            isin = data[0].get("isin")
-            if isin and isinstance(isin, str) and len(isin.strip()) > 0:
-                return isin.strip()
-    except (ValueError, TypeError):
-        pass
-    except json.JSONDecodeError:
-        pass
     except Exception:
-        pass
+        return None
+    if not isinstance(data, list):
+        return None                     # an error payload, not an answer
+    if data and isinstance(data[0], dict):
+        isin = data[0].get("isin")
+        if isinstance(isin, str) and isin.strip():
+            return isin.strip()
     return ""
+
+
+class NamesFileUnreadable(RuntimeError):
+    """stock_names.csv exists but could not be read in full. Writers must not
+    rewrite it then: a rewrite would replace ~59k rows with the part that was
+    read (audit 2026-11-15)."""
+
+
+# More rows than this share failing to parse means the file is not what we
+# think it is, and nothing is written back.
+_NAMES_MAX_BAD_SHARE = 0.01
 
 
 def _read_names_csv():
@@ -100,9 +114,14 @@ def _read_names_csv():
     every writer funnels through _write_names_csv, which would otherwise emit the
     original four columns and wipe the sector tags on the next Update All."""
     names = {}
+    rows_seen = bad = 0
     try:
         with open(_NAMES_CSV, newline='', encoding='utf-8') as f:
             for row in csv.reader(f):
+                if row:
+                    rows_seen += 1
+                if len(row) < 2 and row:
+                    bad += 1
                 if len(row) >= 2:
                     try:
                         iref = int(row[0])
@@ -113,12 +132,19 @@ def _read_names_csv():
                         sec_name  = row[5].strip() if len(row) >= 6 else ""
                         if nm:
                             names[iref] = (nm, isin_val, mlist_val, sec_id, sec_name)
+                        else:
+                            bad += 1
                     except (ValueError, IndexError):
-                        pass
+                        bad += 1
     except FileNotFoundError:
-        pass
-    except Exception:
-        pass
+        return {}                       # a cold start, not a failure
+    except Exception as e:
+        # Used to be swallowed, returning a partial or empty map that every
+        # upsert then wrote back over the whole file.
+        raise NamesFileUnreadable(f"stock_names.csv could not be read: {e!r}") from e
+    if rows_seen >= 100 and bad > rows_seen * _NAMES_MAX_BAD_SHARE:
+        raise NamesFileUnreadable(f"stock_names.csv: {bad} of {rows_seen} rows could not be "
+                                  f"parsed; not rewriting it")
     return names
 
 
@@ -181,8 +207,19 @@ def upsert_name_csv(insref, raw_name, isin=None, mlist=None):
     """Update or insert insref -> raw_name, isin, list in stock_names.csv.
     Sector columns (4,5), when present, are preserved by _merge_name."""
     with _names_lock, _names_file_lock():
-        names = _read_names_csv()
-        if _merge_name(names, insref, raw_name, isin, mlist):
+        try:
+            names = _read_names_csv()
+        except NamesFileUnreadable as e:
+            print(f" stock_names.csv not updated: {e}")
+            return
+        try:
+            key = int(insref)
+        except (TypeError, ValueError):
+            return
+        before = names.get(key)
+        # Rewrite the ~2 MB file only when the row actually changed. The stock
+        # page's refresh calls this on every poll with the same name.
+        if _merge_name(names, insref, raw_name, isin, mlist) and names.get(key) != before:
             _write_names_csv(names)
 
 
@@ -198,17 +235,27 @@ def upsert_names_bulk(updates):
     Returns the number of entries applied.
     """
     with _names_lock, _names_file_lock():
-        names   = _read_names_csv()
-        applied = 0
+        try:
+            names = _read_names_csv()
+        except NamesFileUnreadable as e:
+            print(f" stock_names.csv not updated: {e}")
+            return 0
+        applied = changed = 0
         for upd in updates:
             upd = tuple(upd)
             if len(upd) < 2:
+                continue
+            try:
+                before = names.get(int(upd[0]))
+            except (TypeError, ValueError):
                 continue
             if _merge_name(names, upd[0], upd[1],
                            upd[2] if len(upd) > 2 else None,
                            upd[3] if len(upd) > 3 else None):
                 applied += 1
-        if applied:
+                if names.get(int(upd[0])) != before:
+                    changed += 1
+        if changed:
             _write_names_csv(names)
         return applied
 
@@ -224,7 +271,11 @@ def upsert_sectors_bulk(updates):
     Returns the number of rows updated.
     """
     with _names_lock, _names_file_lock():
-        names   = _read_names_csv()
+        try:
+            names = _read_names_csv()
+        except NamesFileUnreadable as e:
+            print(f" stock_names.csv not updated: {e}")
+            return 0
         applied = 0
         for upd in updates:
             upd = tuple(upd)

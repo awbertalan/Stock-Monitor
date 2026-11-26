@@ -38,7 +38,7 @@
 <body>
   <h2>Live Breakout</h2>
   <p class="subtitle">Long-hold momentum engine — buys the strongest <strong>fresh 52-week highs</strong> among the 150 most-traded Swedish stocks at the confirmed close.
-    Target <strong>+10% from week 4</strong>, stop <strong>−15%</strong>, sold by <strong>week 12</strong> · 20 equal slots · separate 1M wallet ·
+    Target <strong>+10% from week 4</strong>, stop <strong>−15%</strong>, sold by <strong>week 12</strong> · 40 equal slots · separate wallet ·
     exempt from the cross-wallet duplicate rule. Judge it against the index, not against zero.</p>
   <nav>
     <a href="/">Dashboard</a>
@@ -249,17 +249,21 @@
       try {
         const [pf, log, sellQueue] = await Promise.all([
           fetch('/live-breakout-portfolio').then(r => r.json()),
-          fetch('/live-breakout-log').then(r => r.json()),
+          fetch('/live-breakout-log').then(r => r.json()).catch(() => null),   // a log failure must not hide the wallet
           fetch('/live-breakout-force-sell').then(r => r.json()).catch(() => []),
           loadTiers(),
           loadSectors(),
           loadVersions(),
         ]);
         forceSellSet = new Set(Array.isArray(sellQueue) ? sellQueue : []);
+        applyCosts(pf);          // fees: break-even bar + the note under the tiles
+        renderEngineNotices(pf); // deferred Sell now, skipped exits, detector errors
         renderPortfolio(pf);
-        renderLog(log);
+        markRefresh(true, pf.last_run);
+        if (log) renderLog(log);
       } catch (e) {
         console.error('refresh failed', e);
+        markRefresh(false);
       }
     }
 
@@ -335,7 +339,7 @@
       metaEl.textContent =
         (isToday ? 'Today' : `From ${w.date} — not today`)
         + `: prices from the price sweep at ${hhmm(w.prices_as_of)} (the feed itself runs ~15 min behind), `
-        + `list updated ${hhmm(w.computed)} · ${w.free_slots} of 20 slots free · ${canTrigger} of ${w.universe} names `
+        + `list updated ${hhmm(w.computed)} · ${w.free_slots} of ${w.slots || 20} slots free · ${canTrigger} of ${w.universe} names `
         + `can trigger today (${w.blocked_recent} made a new high in the last 20 sessions).`
         + (passRan ? ' Tonight\'s pass has run — Latest scan below shows what was actually bought.' : '');
       const rows = Array.isArray(w.rows) ? w.rows : [];
@@ -415,7 +419,8 @@
       document.getElementById('stat-cash').textContent = fmt(cash, 0) + ' SEK';
       document.getElementById('stat-cash-sub').textContent =
         `${Object.keys(positions).length} live, ${closed.length} closed`;
-      document.getElementById('stat-open').textContent = `${Object.keys(positions).length} / 20`;
+      document.getElementById('stat-open').textContent =
+        `${Object.keys(positions).length}${p.slots ? ' / ' + p.slots : ''}`;
       document.getElementById('stat-open-sub').textContent = `${fmt(openVal, 0)} SEK deployed`;
       const realizedEl = document.getElementById('stat-realized');
       realizedEl.textContent = sign(realized) + ' SEK';
@@ -513,11 +518,12 @@
           const pnl  = pos.shares * (now - pos.entry_price);
           const ret  = now / pos.entry_price - 1;
           const queued  = forceSellSet.has(tk);
-          const canSell = queued || ret >= SELL_MIN_RET;
+          const canSell = queued || unquotedMap(p).has(tk) || ret >= SELL_MIN_RET;
           const early   = pos.tp_live_from && todayIso() < pos.tp_live_from;
           const btnLabel = queued ? '✓ Sell queued' : 'Sell now';
           const btnTitle = queued
             ? 'Position is queued for sale on the next engine run — click to cancel'
+            : unquotedMap(p).has(tk) ? noQuoteSellTitle(unquotedMap(p).get(tk))
             : (ret >= SELL_MIN_RET
                  ? `Manually sell at market on next run (+${(ret*100).toFixed(2)}% unrealized)`
                    + (early ? ` — before week 4 this departs from the tested rules` : '')

@@ -12,6 +12,7 @@ import newsScrapper
 import tradesScrapper
 import ohlc_capture
 import calendar_cache
+import env_loader
 import engine_common as ec
 import version as V
 
@@ -215,6 +216,22 @@ def _read_live_breakout_portfolio():
                 "closed_trades": [], "last_run": None}
 
 
+def _shown(wallet):
+    """The wallet as the pages show it: every figure after broker fees.
+
+    Trades the engines booked under the cost model already are. Older ones
+    get an estimated fee here, on a copy, each time the wallet is read
+    (ec.costs_view); the file on disk is never rewritten. Used for what is
+    served to a page and for the per-version rollup, and for nothing that
+    feeds back into an engine or a wallet file. Fails soft to the stored
+    wallet: a page showing before-cost figures beats a page that is down."""
+    try:
+        return ec.costs_view(wallet)
+    except Exception as e:
+        print(f"[costs] could not build the after-costs view: {e!r}")
+        return wallet
+
+
 # ── changelog / version ledger ───────────────────────────────────────────────
 # CHANGELOG.json carries two version tiers (see lib/version.py). The page wants
 # the ledger *plus* what each strategy version actually did to the P&L, which
@@ -240,7 +257,7 @@ def _version_performance():
     out = {}
     for engine, read in _CHANGELOG_WALLET_READERS.items():
         try:
-            st = read()
+            st = _shown(read())     # after broker fees, like the live pages
         except Exception:
             continue
         buckets = {}
@@ -257,7 +274,7 @@ def _version_performance():
             b["pnl"] += float(tr.get("pnl_sek") or 0.0)
             if tr.get("version_source") == "backfilled":
                 b["backfilled"] += 1
-            if tr.get("reason") != "STALE":
+            if tr.get("reason") != "STALE" and not tr.get("unmanaged"):
                 b["scored"] += 1
                 b["ret_sum"] += float(tr.get("ret_pct") or 0.0)
                 if float(tr.get("pnl_sek") or 0.0) > 0:
@@ -350,6 +367,36 @@ def _market_is_open(now):
     return is_td(now.date()) and _MARKET_OPEN_MIN <= m < close_min(now.date())
 
 
+# A stock page refreshes its instrument on a timer (30 s by default), one
+# Millistream request per tick per open tab. Outside the session there is
+# nothing new to fetch. The feed runs 15 minutes behind, so the day's last
+# prints land by about close + 15; twenty minutes covers that.
+_AUTO_REFRESH_GRACE_MIN = 20
+# The only instruments whose session we actually know: the engines' calendar is
+# Nasdaq Stockholm's share market, and the SEK indices are computed over it.
+_STOCKHOLM_SESSION_TYPES = ("Equity", "Index")
+
+
+def _auto_refresh_skip_reason(now, inst_type, currency):
+    """Why a timer-driven single-stock refresh would bring nothing new, as a
+    short phrase for the page, or None when it is worth one request.
+
+    Stockholm shares and SEK indices follow the engines' calendar: a trading
+    day, from the open until the feed has caught up with the close (13:00 on a
+    half-day). For everything else we hold no calendar. US indices trade until
+    22:00 here, Tokyo trades overnight, and SEK certificates and warrants have
+    evening sessions, so for those only the weekend is certain."""
+    if currency == "SEK" and inst_type in _STOCKHOLM_SESSION_TYPES:
+        is_td, close_min = _engine_calendar()
+        d, m = now.date(), now.hour * 60 + now.minute
+        if not is_td(d):
+            return "Stockholm market closed today"
+        if not (_MARKET_OPEN_MIN <= m < close_min(d) + _AUTO_REFRESH_GRACE_MIN):
+            return "Stockholm market closed"
+        return None
+    return "weekend" if now.weekday() >= 5 else None
+
+
 def _last_completed_session(now):
     """Date of the most recent trading day whose close (17:30, 13:00 on a
     half-day) has already passed.
@@ -406,6 +453,102 @@ def _session_coverage(stamp, session, close_min):
     return "ok", None
 
 
+# The 'All N engines' row stands for ONE fault (the Mac asleep, the scheduler
+# dead), so it is only used when every engine stopped within this many minutes
+# of the others. An engine that stopped earlier has a fault of its own, and the
+# merged row used to hide it behind the healthiest engine's milder status.
+_HEALTH_COLLAPSE_SPREAD_MIN = 15
+
+# 'Price sweep' row. The scheduler polls every _AUTO_REFRESH_POLL_S and starts a
+# due sweep at once, so a sweep can only be late if the scheduler stopped, the
+# sweep hangs, or scheduled sweeps are switched off.
+_SWEEP_STALL_S        = 5 * 60    # scheduler silent this long = stopped
+_SWEEP_SLOW_MIN       = 60        # a sweep still running after this = stuck
+_SWEEP_MAX_FAIL_SHARE = 0.10      # more instruments than this failing = warn
+
+# Engine runs that failed part-way, written by live_signals' __main__ and
+# cleared by the engine's next clean run.
+ENGINE_CRASHES_PATH = os.path.join(STATE_DIR, "engine_crashes.json")
+_CRASH_LABELS = {"signals": "Signals", "patterns": "Patterns",
+                 "cross": "Cross", "breakout": "Breakout"}
+
+
+def _stamps_agree(stamps, open_now):
+    """Did every engine stop within _HEALTH_COLLAPSE_SPREAD_MIN of the others?
+    Judged on the stamp the rows were judged on: last_run while the market is
+    open, the last in-session tick otherwise."""
+    ts = [s[0] if open_now else s[1] for s in stamps]
+    return (max(ts) - min(ts)).total_seconds() / 60.0 <= _HEALTH_COLLAPSE_SPREAD_MIN
+
+
+def _sweep_health(now_wall=None):
+    """Health row for the scheduled price sweep (the job that rewrites every
+    stock's price files; Patterns holds its buys when they fall behind). It had
+    no row at all, so a dead sweep showed up only as Patterns going quiet."""
+    import datetime as _dt
+    now_wall = time.time() if now_wall is None else now_wall
+    st = dict(_refresh_all_status)
+    fin = st.get("finished_at")
+    last = (_dt.datetime.fromtimestamp(fin).strftime("%Y-%m-%d %H:%M")
+            if isinstance(fin, (int, float)) else None)
+    row = lambda status, detail: {"name": "Price sweep", "status": status,
+                                  "last": last, "detail": detail}
+    try:
+        enabled = _load_settings().get("auto_refresh_enabled", True)
+    except Exception:
+        enabled = True
+    if not enabled:
+        return row("warn", "scheduled sweeps are switched off in Settings, so the price "
+                           "files only change on Update All")
+    if st.get("running"):
+        started = st.get("started_at")
+        mins = (now_wall - started) / 60.0 if isinstance(started, (int, float)) else None
+        prog = f" ({st.get('done', 0)}/{st.get('total', 0)})" if st.get("total") else ""
+        if mins is not None and mins > _SWEEP_SLOW_MIN:
+            return row("warn", f"still running after {mins:.0f} min{prog}")
+        return row("ok", "running" + prog)
+    poll = _AUTO_REFRESH_SCHED.get("last_poll")
+    if not isinstance(poll, (int, float)) or now_wall - poll > _SWEEP_STALL_S:
+        ago = f"{(now_wall - poll) / 60:.0f} min ago" if isinstance(poll, (int, float)) else "never"
+        return row("critical", f"the sweep scheduler has stopped (last check {ago}); "
+                               f"restart the server")
+    if fin is None:
+        return row("ok", "no sweep has finished since the server started")
+    msg = str(st.get("message") or "")
+    if st.get("ok") is False:
+        return row("warn", f"the last sweep failed: {msg[:200]}")
+    fetched = max(0, (st.get("total") or 0) - (st.get("skipped") or 0))
+    errs = (st.get("errors") or 0) + (st.get("soft") or 0)
+    if fetched and errs / fetched > _SWEEP_MAX_FAIL_SHARE:
+        return row("warn", f"the last sweep failed or wrote nothing for {errs} of "
+                           f"{fetched} instruments")
+    return row("ok", f"last finished {(now_wall - fin) / 60:.0f} min ago")
+
+
+def _crash_rows():
+    """One row per engine whose last run failed part-way. Its sales are saved
+    before anything else, so the wallet's last_run kept moving and the engine
+    row read ok while its scan, buys and page data had stopped."""
+    data = ec.read_json(ENGINE_CRASHES_PATH, {})
+    rows = []
+    for key, c in sorted((data or {}).items() if isinstance(data, dict) else []):
+        if not isinstance(c, dict):
+            continue
+        n = c.get("count") if isinstance(c.get("count"), int) and c.get("count") > 0 else 1
+        ts = str(c.get("ts") or "?").replace("T", " ")[:16]
+        since = str(c.get("since") or c.get("ts") or "?").replace("T", " ")[:16]
+        when = (f"failed on its last {n} runs, since {since}" if n > 1
+                else f"its run at {ts} failed")
+        where = f" at {c['where']}" if c.get("where") else ""
+        rows.append({"name": f"{_CRASH_LABELS.get(key, key)} run",
+                     "status": "critical" if n >= 3 else "warn",
+                     "last": c.get("ts"),
+                     "detail": (f"{when}: {c.get('error') or 'unknown error'}{where}. The run "
+                                f"stopped part-way, so whatever comes after that point (scan, "
+                                f"buys, page data) did not happen")})
+    return rows
+
+
 def _live_health():
     import datetime as _dt
     now      = _dt.datetime.now()
@@ -459,7 +602,8 @@ def _live_health():
     # is behind it is one fault — the Mac asleep or off, or the scheduler dead —
     # not four rows, and not whichever engine happened to show it. Ticks since
     # the close tell those apart: the scheduler is alive, so the gap was sleep.
-    if len(engines) > 1 and len(stamps) == len(engines) and all(f for _, _, f in stamps):
+    if (len(engines) > 1 and len(stamps) == len(engines) and all(f for _, _, f in stamps)
+            and _stamps_agree(stamps, open_now)):
         latest  = max(r for r, _, _ in stamps)
         age_min = (now_utc - latest).total_seconds() / 60.0
         if open_now:
@@ -572,6 +716,36 @@ def _live_health():
                                     + " — armed, and will market-sell the next "
                                       "position opened in that name")})
 
+    # Held names without a real quote for NO_QUOTE_FLAG_SESSIONS+ sessions
+    # (apply_exit_checks writes unquoted_positions). Never sold by the engine;
+    # the owner decides with Sell now, which books the last real price.
+    for label, _fname in _HEALTH_ENGINES:
+        st = states.get(label)
+        if not st:
+            continue
+        held = st.get("positions") or {}
+        unq = [u for u in (st.get("unquoted_positions") or [])
+               if isinstance(u, dict) and u.get("ticker") in held]
+        if unq:
+            jobs.append({"name": f"{label} positions without quotes", "status": "warn",
+                         "last": None,
+                         "detail": "; ".join(
+                             f"{u['ticker']}: none for {u.get('sessions')} sessions, last real "
+                             f"price {u.get('last_price')} on {u.get('since')}" for u in unq)
+                             + " — never sold automatically; Sell now books that last price, "
+                               "marked unmanaged and left out of the win rate"})
+
+    try:
+        jobs.append(_sweep_health())
+    except Exception as e:                         # noqa: BLE001
+        jobs.append({"name": "Price sweep", "status": "warn", "last": None,
+                     "detail": f"could not be checked: {e!r}"})
+    try:
+        jobs.extend(_crash_rows())
+    except Exception as e:                         # noqa: BLE001
+        jobs.append({"name": "Engine runs", "status": "warn", "last": None,
+                     "detail": f"crash record unreadable: {e!r}"})
+
     rank  = {"ok": 0, "warn": 1, "critical": 2}
     items = engines + jobs
     worst = max((i["status"] for i in items), key=lambda s: rank[s]) if items else "ok"
@@ -593,39 +767,86 @@ def _live_health():
 _HEALTH_WATCH_INTERVAL_S = 15 * 60
 
 
+# A pass that comes much later than the interval means this process was
+# suspended (the Mac slept). The world it then sees is mid-catch-up: the price
+# sweep about to run, engines about to tick. That pass only notes the wake;
+# the next one, an interval later, judges.
+_HEALTH_WAKE_SLACK_S = 5 * 60
+_HEALTH_RANK = {"ok": 0, "warn": 1, "critical": 2}
+
+
+def _health_signature(health):
+    """{row name: status} for every row that is not ok. Never the detail text:
+    ages change on every pass."""
+    return {i.get("name"): i.get("status")
+            for i in (health.get("engines") or []) + (health.get("jobs") or [])
+            if i.get("status") != "ok"}
+
+
+def _health_watchdog_message(last, health):
+    """(title, lines, priority, tag) to push, or None.
+
+    It used to compare only the single `worst` status between passes, so one
+    standing problem (an orphaned Sell-now entry, a calendar warning) kept
+    `worst` unchanged and silenced every later fault at that level, all
+    engines going dark included. Now it pushes when any row is new or worse
+    than at the last alert, and says 'recovered' when nothing is left.
+    Rows that only improved are remembered without a push."""
+    sig = _health_signature(health)
+    if not sig:
+        if not last:
+            return None
+        return ("✅ Engine health: recovered",
+                ["All engines and daily jobs are current again."], 3, "white_check_mark")
+    fresh = {n for n, s in sig.items()
+             if _HEALTH_RANK.get(s, 2) > _HEALTH_RANK.get(last.get(n, "ok"), 0)}
+    if not fresh:
+        return None
+    rows = [i for i in (health.get("engines") or []) + (health.get("jobs") or [])
+            if i.get("status") != "ok"]
+    rows.sort(key=lambda i: i.get("name") not in fresh)
+    lines = [("new: " if i.get("name") in fresh else "still: ")
+             + f"{i.get('name')}: {i.get('detail') or i.get('status')}" for i in rows]
+    worst = health.get("worst") or "warn"
+    return (f"🚨 Engine health: {worst}", lines,
+            5 if worst == "critical" else 4, "rotating_light")
+
+
+def _health_watchdog_pass(wd, now_wall):
+    """One watchdog pass; returns what it did, for the log and the tests:
+    'woke', 'quiet', 'pushed' or 'push-failed'."""
+    woke = now_wall - wd["prev_wall"] > _HEALTH_WATCH_INTERVAL_S + _HEALTH_WAKE_SLACK_S
+    wd["prev_wall"] = now_wall
+    if woke:
+        print("[health-watchdog] back after a pause (Mac asleep?) — judging on the next pass")
+        return "woke"
+    health = _live_health()
+    msg = _health_watchdog_message(wd["last"], health)
+    sig = _health_signature(health)
+    if msg is None:
+        wd["last"] = sig
+        return "quiet"
+    import notify
+    title, lines, priority, tag = msg
+    notify.queue_message(title, lines, tag=tag, priority=priority)
+    sent, failed, _ = notify.flush()
+    print(f"[health-watchdog] {title}: {sent} sent, {failed} failed")
+    # Remember what was alerted only when nothing FAILED, so a push that could
+    # not be delivered (ntfy down, no network) is retried on the next pass. A
+    # flush that sent nothing because the sinks are switched off is not a
+    # failure: the owner turned them off.
+    if failed == 0:
+        wd["last"] = sig
+        return "pushed"
+    return "push-failed"
+
+
 def _health_watchdog_loop():
-    last = "ok"
+    wd = {"last": {}, "prev_wall": time.time()}
     while True:
         time.sleep(_HEALTH_WATCH_INTERVAL_S)
         try:
-            health = _live_health()
-            worst  = health.get("worst", "ok")
-            if worst == last:
-                continue
-            import notify
-            if worst == "ok":
-                notify.queue_message("✅ Engine health: recovered",
-                                     ["All engines and daily jobs are current again."],
-                                     tag="white_check_mark", priority=3)
-            else:
-                lines = [f"{i['name']}: {i.get('detail') or i['status']}"
-                         for i in (health.get("engines") or []) + (health.get("jobs") or [])
-                         if i.get("status") != "ok"]
-                notify.queue_message(f"🚨 Engine health: {worst}",
-                                     lines or ["(no detail)"],
-                                     tag="rotating_light",
-                                     priority=5 if worst == "critical" else 4)
-            sent, failed, _ = notify.flush()
-            print(f"[health-watchdog] {last} -> {worst}: {sent} sent, {failed} failed")
-            # Advance the "already alerted" mark only when nothing FAILED, so a
-            # push that could not be delivered (ntfy down, no network) is retried
-            # on the next pass instead of being remembered as "already told them"
-            # — the one thing this loop exists to prevent. A flush that sent
-            # nothing because the sinks are switched off is not a failure: the
-            # owner turned them off, and holding the transition forever would
-            # re-alert on every pass once they turned them back on.
-            if failed == 0:
-                last = worst
+            _health_watchdog_pass(wd, time.time())
         except Exception as e:                         # noqa: BLE001
             print(f"[health-watchdog] check failed: {e!r}")
 
@@ -690,7 +911,7 @@ def _calendar_events(insref):
             evts = calendar_cache.fetch_calendar(insref, timeout=6)
         return {"events": evts or []}
     except Exception as e:
-        return {"events": [], "error": str(e)}
+        return {"events": [], "error": env_loader.scrub(e)}
 
 
 def _write_live_limit_orders(orders):
@@ -960,11 +1181,22 @@ def _validated_ntfy_server(value):
 
 _index_lock          = threading.Lock()
 _refresh_status_lock = threading.Lock()
+# "finished_at" is the wall-clock time (time.time()) the last full sweep ended,
+# however it was started: the scheduler, start-up or the Update All button. The
+# scheduler measures its interval from it, so a manual sweep also resets the
+# clock instead of being followed by a scheduled one minutes later.
 _refresh_all_status  = {"running": False, "done": 0, "total": 0, "skipped": 0,
-                        "errors": 0, "errors_sample": [], "message": ""}
+                        "errors": 0, "errors_sample": [], "message": "",
+                        "finished_at": None, "started_at": None, "ok": None,
+                        "soft": 0, "soft_sample": []}
 _backfill_status     = {"running": False, "done": 0, "total": 0, "fetched": 0, "skipped": 0, "errors": 0, "message": ""}
-_isin_status         = {"running": False, "done": 0, "total": 0, "updated": 0, "failed": 0, "elapsed_s": 0, "message": ""}
-_list_status         = {"running": False, "done": 0, "total": 0, "updated": 0, "failed": 0, "skipped": 0, "elapsed_s": 0, "message": ""}
+# "scoped" tells the Settings page that this server's lookup jobs ask only about
+# instruments in scope. Pages are read from disk on every request but this
+# process is not reloaded, so a page newer than the server it talks to is normal
+# right after an update. Without the marker the page refuses to start a job
+# that, on a server from before 0.30.2, asks about every one of ~57,000 rows.
+_isin_status         = {"running": False, "done": 0, "total": 0, "updated": 0, "failed": 0, "elapsed_s": 0, "message": "", "scoped": True}
+_list_status         = {"running": False, "done": 0, "total": 0, "updated": 0, "failed": 0, "skipped": 0, "elapsed_s": 0, "message": "", "scoped": True}
 
 
 def _scan_currencies():
@@ -1014,37 +1246,6 @@ def _scan_all_stocks():
                     "path":     f"{inst_type}/{currency}/{folder}",
                 })
     return stocks
-
-
-def _upsert_index(entry):
-    with _index_lock:
-        # "Absent" and "unparseable" are not the same thing here. An absent index
-        # is a legitimate cold start, but an unparseable one used to fall back to
-        # [] and then write that back — collapsing the ~9.6 MB index of every
-        # instrument on disk to the single row being upserted, silently. Refuse
-        # instead: the index is a derived cache that the next /refresh-all rebuilds
-        # wholesale from _scan_all_stocks(), so skipping one upsert costs nothing
-        # while overwriting it costs everything.
-        try:
-            with open(INDEX_PATH, encoding='utf-8') as f:
-                index = json.load(f)
-        except FileNotFoundError:
-            index = []
-        except json.JSONDecodeError as e:
-            print(f"[index] {INDEX_PATH} is unparseable ({e}) — skipping the upsert of "
-                  f"{entry.get('name') or entry.get('insref')}; run a full refresh to rebuild it")
-            return
-        if not isinstance(index, list):
-            print(f"[index] {INDEX_PATH} is not a JSON list — skipping the upsert of "
-                  f"{entry.get('name') or entry.get('insref')}; run a full refresh to rebuild it")
-            return
-        for i, e in enumerate(index):
-            if e.get("insref") == entry["insref"]:
-                index[i] = entry
-                break
-        else:
-            index.append(entry)
-        ec.write_json_atomic(INDEX_PATH, index, ensure_ascii=False, indent=None)
 
 
 def _filter_label(update_filter):
@@ -1249,7 +1450,9 @@ def _do_refresh_all(update_filter=None):
     # anywhere. The status dict now also carries how the sweep ENDED, not just
     # how far it got.
     _refresh_all_status.update({"errors": 0, "errors_sample": [], "skipped": 0,
-                                "message": "Running…"})
+                                "soft": 0, "soft_sample": [],
+                                "message": "Running…", "started_at": time.time(),
+                                "ok": None})
     try:
         import datetime as _dt
         # Always scan the directory so every stock with CSV data is included,
@@ -1301,6 +1504,7 @@ def _do_refresh_all(update_filter=None):
 
         def refresh_one(stock):
             err = None
+            soft = None
             try:
                 stock_dir = os.path.normpath(os.path.join(INST_DIR, stock["path"]))
                 if stock_dir.startswith(INST_DIR):
@@ -1313,15 +1517,27 @@ def _do_refresh_all(update_filter=None):
                     note_fetch(stock["insref"], ok=True)
                     with names_lock:
                         pending_names[stock["insref"]] = raw_name
-                    webScrapper.update_csvs(
+                    wrote = webScrapper.update_csvs(
                         stock["name"], stock["insref"], rows,
                         output_dir=stock_dir, rel_path=stock["path"],
                         inst_type=stock["type"], currency=stock["currency"],
                         display_name=raw_name,
                     )
-                    infoScrapper.sync_history(
+                    hist = infoScrapper.sync_history(
                         stock["name"], stock["insref"], output_dir=stock_dir
                     )
+                    # Neither raises when it writes nothing: update_csvs returns
+                    # False for a reply that parsed to no rows, sync_history a
+                    # reason ending in 'failed'. Both used to count as success,
+                    # so a sweep that wrote nothing read 'no errors'.
+                    misses = []
+                    if wrote is False:
+                        misses.append("prices parsed to no rows")
+                    reason = hist.get("reason") if isinstance(hist, dict) else ""
+                    if isinstance(reason, str) and reason.endswith("failed"):
+                        misses.append(f"daily history {reason}")
+                    if misses:
+                        soft = f"{stock['name']}: " + ", ".join(misses)
             except Exception as e:
                 # This was a bare `except Exception: pass` with the done counter
                 # ticking regardless, so a sweep in which every fetch raised (an
@@ -1331,6 +1547,10 @@ def _do_refresh_all(update_filter=None):
                 err = f"{stock['name']}: {e!r}"
             with done_lock:
                 _refresh_all_status["done"] += 1
+                if soft and not err:
+                    _refresh_all_status["soft"] += 1
+                    if len(_refresh_all_status["soft_sample"]) < 5:
+                        _refresh_all_status["soft_sample"].append(soft)
                 if err:
                     _refresh_all_status["errors"] += 1
                     if len(_refresh_all_status["errors_sample"]) < 5:
@@ -1373,7 +1593,11 @@ def _do_refresh_all(update_filter=None):
         fetched = total - skipped
         errs    = _refresh_all_status["errors"]
         sample  = "; ".join(_refresh_all_status["errors_sample"])
+        soft    = _refresh_all_status.get("soft") or 0
         notes   = []
+        if soft:
+            notes.append(f"{soft} wrote nothing ("
+                         + "; ".join(_refresh_all_status.get("soft_sample") or []) + ")")
         if skipped:
             notes.append(f"{skipped} skipped as delisted")
         if dead_summary and dead_summary["marked"]:
@@ -1398,7 +1622,9 @@ def _do_refresh_all(update_filter=None):
         elif errs:
             _refresh_all_status["message"] = f"Completed with {errs} of {fetched} failing{extra}. {sample}"
         else:
-            _refresh_all_status["message"] = f"Completed — {fetched} instruments, no errors{extra}"
+            _refresh_all_status["message"] = (
+                f"Completed — {fetched} instruments, no errors{extra}" if not soft
+                else f"Completed — {fetched} instruments{extra}")
         print(f"[refresh] {_refresh_all_status['message']}")
     except Exception as e:
         import traceback
@@ -1407,6 +1633,10 @@ def _do_refresh_all(update_filter=None):
         traceback.print_exc()
     finally:
         _refresh_all_status["running"] = False
+        _refresh_all_status["finished_at"] = time.time()
+        # Read by the 'Price sweep' health row: every way the sweep can fail
+        # outright writes a message starting with FAILED.
+        _refresh_all_status["ok"] = not str(_refresh_all_status.get("message") or "").startswith("FAILED")
         with _dashboard_cache_lock:
             _dashboard_cache.clear()
 
@@ -1444,65 +1674,144 @@ def _do_backfill():
 
 _CANONICAL_LISTS = {"large cap", "mid cap", "small cap", "first north", "spotlight"}
 
-def _do_update_lists():
-    names = _load_names()
-    _list_status.update({
-        "running": True, "done": 0, "total": len(names),
-        "updated": 0, "failed": 0, "skipped": 0, "elapsed_s": 0, "message": "Running…",
-    })
+# "Update Market Lists" and "Update ISINs" cost one Millistream request per
+# instrument they ask about. They used to ask about every row of stock_names.csv
+# that lacked the field (about 57,800 of 59,000 rows for lists, 57,400 for ISINs)
+# on every click, and remembered nothing, so the next click repeated all of them.
+# Now they ask only about instruments that are on disk, inside the configured
+# update filter and not confirmed delisted, and a clean "there is none" answer
+# is remembered here so that instrument is not asked again for a month.
+LOOKUP_CHECKS_PATH   = os.path.join(STATE_DIR, "lookup_checks.json")
+_LOOKUP_RECHECK_DAYS = 30
+_LOOKUP_PAUSE_S      = 0.1          # between requests; never faster than before
+_LOOKUP_FLUSH_EVERY  = 50           # answers between saves, so a restart mid-run keeps them
+_lookup_checks_lock  = threading.Lock()
+
+
+def _load_lookup_checks():
+    """{"list": {insref: "YYYY-MM-DD"}, "isin": {...}}: the day each instrument
+    last answered "none". A missing or unreadable file only costs re-asking."""
+    data = ec.read_json(LOOKUP_CHECKS_PATH, {})
+    if not isinstance(data, dict):
+        data = {}
+    for kind in ("list", "isin"):
+        if not isinstance(data.get(kind), dict):
+            data[kind] = {}
+    return data
+
+
+def _save_lookup_checks(kind, entries):
+    """Write one kind's answers, leaving the other kind's as they are on disk
+    now. The two jobs can run at the same time and each holds its own
+    start-of-run copy of the file; writing that whole copy back would erase
+    everything the other job had learned. True when saved."""
+    try:
+        with _lookup_checks_lock:
+            data = _load_lookup_checks()
+            data[kind] = entries
+            ec.write_json_atomic(LOOKUP_CHECKS_PATH, data, indent=None)
+        return True
+    except OSError as e:
+        print(f"[lookup] could not save {LOOKUP_CHECKS_PATH} ({e})")
+        return False
+
+
+def _lookup_candidates(names, kind, checks):
+    """([(insref, name, isin)] worth one request each, {reason: count left out}).
+
+    Scope is the instruments on disk that the update filter covers, which is
+    what the sweep refreshes. For "list" it is narrowed to Equity whatever the
+    filter says: only shares sit on a cap tier, First North or Spotlight."""
+    import datetime as _dt
+    uf = _load_settings().get("update_filter")
+    type_filter = uf.get("types") if isinstance(uf, dict) else None
+    curr_filter = uf.get("currencies") if isinstance(uf, dict) else None
+    dead   = _load_dead()
+    now    = _dt.datetime.now(_dt.timezone.utc)
+    cutoff = (_dt.date.today() - _dt.timedelta(days=_LOOKUP_RECHECK_DAYS)).isoformat()
+    seen   = checks[kind]
+    todo, left_out = [], {"out_of_scope": 0, "has_value": 0, "dead": 0, "checked_recently": 0}
+    for s in _scan_all_stocks():
+        insref = s["insref"]
+        row = names.get(insref)
+        if (row is None
+                or (kind == "list" and s["type"] != "Equity")
+                or (type_filter is not None and s["type"] not in type_filter)
+                or (curr_filter is not None and s["currency"] not in curr_filter)):
+            left_out["out_of_scope"] += 1
+            continue
+        name, isin, mlist = row
+        if (mlist.lower() in _CANONICAL_LISTS) if kind == "list" else bool(isin):
+            left_out["has_value"] += 1
+        elif _dead_skipping(dead.get(str(insref)), now):
+            left_out["dead"] += 1
+        elif str(seen.get(str(insref), "")) >= cutoff:
+            left_out["checked_recently"] += 1
+        else:
+            todo.append((insref, name, isin))
+    return todo, left_out
+
+
+def _run_lookup(kind, status, fetch, store):
+    """Shared body of the two jobs. `fetch(insref)` returns the value, "" when
+    Millistream answered that there is none, and None when the request failed;
+    `store(insref, name, isin, value)` writes a found value."""
     t0 = time.time()
-    for insref, (name, isin, mlist) in names.items():
-        try:
-            if mlist.lower() in _CANONICAL_LISTS:
-                _list_status["skipped"] += 1
-            else:
-                new_list = infoScrapper.fetch_list(insref)
-                if new_list:
-                    webScrapper.upsert_name_csv(insref, name, isin, new_list)
-                    _list_status["updated"] += 1
+    none_label = {"list": "on no list", "isin": "have no ISIN"}[kind]
+    checks, dirty = None, False
+    try:
+        names  = _load_names()
+        checks = _load_lookup_checks()
+        todo, left_out = _lookup_candidates(names, kind, checks)
+        status.update({
+            "running": True, "done": 0, "total": len(todo), "updated": 0, "failed": 0,
+            "skipped": sum(left_out.values()), "elapsed_s": 0, "message": "Running…",
+        })
+        none_found = 0
+        today = time.strftime("%Y-%m-%d")
+        for insref, name, isin in todo:
+            try:
+                value = fetch(insref)
+                if value:
+                    store(insref, name, isin, value)
+                    status["updated"] += 1
+                    dirty = (checks[kind].pop(str(insref), None) is not None) or dirty
+                elif value is None:
+                    status["failed"] += 1               # could not ask: ask again next time
                 else:
-                    _list_status["failed"] += 1
-                time.sleep(0.05)
-        except Exception:
-            _list_status["failed"] += 1
-        _list_status["done"] += 1
-    elapsed = round(time.time() - t0)
-    _list_status["running"]   = False
-    _list_status["elapsed_s"] = elapsed
-    _list_status["message"]   = (
-        f"Done — {_list_status['updated']} updated, "
-        f"{_list_status['skipped']} already had list, "
-        f"{_list_status['failed']} not found. ({elapsed}s)"
-    )
+                    none_found += 1
+                    checks[kind][str(insref)] = today   # asked and answered: remember it
+                    dirty = True
+            except Exception:
+                status["failed"] += 1
+            status["done"] += 1
+            if dirty and status["done"] % _LOOKUP_FLUSH_EVERY == 0:
+                dirty = not _save_lookup_checks(kind, checks[kind])
+            time.sleep(_LOOKUP_PAUSE_S)
+        status["message"] = (
+            f"{status['updated']} updated, {none_found} {none_label}, "
+            f"{status['failed']} failed. Not asked: {left_out['has_value']} already set, "
+            f"{left_out['checked_recently']} checked in the last {_LOOKUP_RECHECK_DAYS} days, "
+            f"{left_out['dead']} delisted."
+        )
+    except Exception as e:
+        status["failed"] = max(status.get("failed", 0), 1)
+        status["message"] = f"Stopped: {type(e).__name__}: {env_loader.scrub(e)}"
+    finally:
+        if dirty and checks is not None:
+            _save_lookup_checks(kind, checks[kind])
+        status["running"]   = False
+        status["elapsed_s"] = round(time.time() - t0)
+
+
+def _do_update_lists():
+    _run_lookup("list", _list_status, infoScrapper.fetch_list,
+                lambda insref, name, isin, value: webScrapper.upsert_name_csv(insref, name, isin, value))
 
 
 def _do_update_isins():
-    names = _load_names()
-    _isin_status.update({
-        "running": True, "done": 0, "total": len(names),
-        "updated": 0, "failed": 0, "elapsed_s": 0, "message": "Running…",
-    })
-    t0 = time.time()
-    for insref, (name, isin, _) in names.items():
-        try:
-            if not isin:
-                new_isin = webScrapper._fetch_isin(insref)
-                if new_isin:
-                    webScrapper.upsert_name_csv(insref, name, new_isin)
-                    _isin_status["updated"] += 1
-                else:
-                    _isin_status["failed"] += 1
-                time.sleep(0.1)
-        except Exception:
-            _isin_status["failed"] += 1
-        _isin_status["done"] += 1
-    elapsed = round(time.time() - t0)
-    _isin_status["running"]   = False
-    _isin_status["elapsed_s"] = elapsed
-    _isin_status["message"]   = (
-        f"Done — {_isin_status['updated']} updated, "
-        f"{_isin_status['failed']} not found. ({elapsed}s)"
-    )
+    _run_lookup("isin", _isin_status, webScrapper._fetch_isin,
+                lambda insref, name, isin, value: webScrapper.upsert_name_csv(insref, name, value))
 
 
 def _read_market_context():
@@ -1562,19 +1871,22 @@ def _do_refresh_indices():
 
 
 def _do_refresh_one(rel_path, inst_type, currency, stock_dir, insref, name):
+    """Fetch one instrument's prints and write its CSVs. True when it worked."""
     try:
         _, _, rows, raw_name = webScrapper.fetch_stock(insref)
         _dead_revive(insref)
         webScrapper.update_csvs(name, insref, rows, output_dir=stock_dir,
                                 rel_path=rel_path, inst_type=inst_type, currency=currency,
                                 display_name=raw_name)
-        webScrapper.upsert_name_csv(insref, raw_name)
-        _upsert_index({"insref": insref, "name": name, "type": inst_type,
-                       "currency": currency, "path": rel_path})
+        webScrapper.upsert_name_csv(insref, raw_name)     # writes only if the row changed
+        # No index upsert here any more: state/stock_index.json has no reader,
+        # and rewriting its 9.6 MB on every stock-page poll was pure waste. The
+        # full sweep still rebuilds it once per run.
         with _dashboard_cache_lock:
             _dashboard_cache.clear()
+        return True
     except Exception:
-        pass
+        return False
 
 
 STATIC = {
@@ -1672,45 +1984,32 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/alerts":
             with _alerts_lock:
                 self._json(_read_alerts())
-        elif parsed.path == "/recommendations":
-            params = urllib.parse.parse_qs(parsed.query)
-            self._recommendations(params.get("insref", [""])[0])
-        elif parsed.path == "/quote":
-            params = urllib.parse.parse_qs(parsed.query)
-            insref = params.get("insref", [""])[0]
-            if insref:
+        elif parsed.path in ("/recommendations", "/quote", "/orderbook", "/news",
+                             "/calendar", "/trades"):
+            # Each of these splices `insref` into a Millistream URL next to the
+            # token, so it is validated here, once, before any fetcher runs.
+            insref = self._insref_arg(parsed)
+            if insref is None:
+                return                                  # 400 already sent
+            if parsed.path == "/calendar":
+                self._json(_calendar_events(insref))
+            elif not insref:
+                self._json({"error": "missing insref"})
+            elif parsed.path == "/recommendations":
+                self._json(infoScrapper.fetch_recommendations(insref))
+            elif parsed.path == "/quote":
                 self._json(infoScrapper.fetch_quote(insref))
-            else:
-                self._json({"error": "missing insref"})
-        elif parsed.path == "/orderbook":
-            params = urllib.parse.parse_qs(parsed.query)
-            insref = params.get("insref", [""])[0]
-            if insref:
+            elif parsed.path == "/orderbook":
                 self._json(infoScrapper.fetch_orderbook(insref))
-            else:
-                self._json({"error": "missing insref"})
-        elif parsed.path == "/news":
-            params = urllib.parse.parse_qs(parsed.query)
-            insref = params.get("insref", [""])[0]
-            if insref:
+            elif parsed.path == "/news":
                 self._json(newsScrapper.fetch_news(insref))
-            else:
-                self._json({"error": "missing insref"})
-        elif parsed.path == "/calendar":
-            params = urllib.parse.parse_qs(parsed.query)
-            self._json(_calendar_events(params.get("insref", [""])[0]))
-        elif parsed.path == "/trades":
-            params = urllib.parse.parse_qs(parsed.query)
-            insref = params.get("insref", [""])[0]
-            limit = params.get("limit", ["1000"])[0]
-            if insref:
+            else:                                       # /trades
+                limit = urllib.parse.parse_qs(parsed.query).get("limit", ["1000"])[0]
                 try:
-                    limit = int(limit)
+                    limit = max(1, min(1000, int(limit)))
                 except ValueError:
                     limit = 1000
                 self._json(tradesScrapper.fetch_trades(insref, limit=limit))
-            else:
-                self._json({"error": "missing insref"})
         elif parsed.path == "/paper-trades":
             with _paper_trades_lock:
                 trades = _read_paper_trades()
@@ -1719,7 +2018,7 @@ class Handler(BaseHTTPRequestHandler):
                     _write_paper_trades(trades)
             self._json(trades)
         elif parsed.path == "/live-portfolio":
-            self._json(_read_live_portfolio())
+            self._json(_shown(_read_live_portfolio()))
         elif parsed.path == "/live-tiers":
             self._json(_live_tier_map())
         elif parsed.path == "/live-sectors":
@@ -1753,18 +2052,18 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/ohlc-status":
             self._json(ohlc_capture.ohlc_status())
         elif parsed.path == "/live-patterns-portfolio":
-            self._json(_read_live_patterns_portfolio())
+            self._json(_shown(_read_live_patterns_portfolio()))
         elif parsed.path == "/live-patterns-log":
             self._json({"text": _read_last_log_run_at(LIVE_PATTERNS_LOG_PATH)})
         elif parsed.path == "/live-cross-portfolio":
-            self._json(_read_live_cross_portfolio())
+            self._json(_shown(_read_live_cross_portfolio()))
         elif parsed.path == "/live-cross-force-sell":
             with _live_cross_force_sell_lock:
                 self._json(_read_force_sell_file(LIVE_CROSS_FORCE_SELL_PATH))
         elif parsed.path == "/live-cross-log":
             self._json({"text": _read_last_log_run_at(LIVE_CROSS_LOG_PATH)})
         elif parsed.path == "/live-breakout-portfolio":
-            self._json(_read_live_breakout_portfolio())
+            self._json(_shown(_read_live_breakout_portfolio()))
         elif parsed.path == "/live-breakout-force-sell":
             with _live_breakout_force_sell_lock:
                 self._json(_read_force_sell_file(LIVE_BREAKOUT_FORCE_SELL_PATH))
@@ -1785,6 +2084,10 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             length = 0
         raw    = self.rfile.read(length)
+
+        if self._cross_site():
+            self._json({"ok": False, "error": "cross-site request refused"}, status=403)
+            return
 
         if self.path == "/notify-test":
             # Fires one specimen buy + sell through every enabled sink. The
@@ -1886,19 +2189,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(e)},
                            status=400 if isinstance(e, (ValueError, TypeError, KeyError)) else 500)
             return
-        if self.path == "/update-isins":
-            if not _isin_status["running"]:
-                threading.Thread(target=_do_update_isins, daemon=True).start()
-                self._json({"started": True})
-            else:
-                self._json({"error": "already running"})
-            return
-        if self.path == "/update-lists":
-            if not _list_status["running"]:
-                threading.Thread(target=_do_update_lists, daemon=True).start()
-                self._json({"started": True})
-            else:
-                self._json({"error": "already running"})
+        if self.path in ("/update-isins", "/update-lists"):
+            status, job = ((_isin_status, _do_update_isins) if self.path == "/update-isins"
+                           else (_list_status, _do_update_lists))
+            # Claim the job here, under the lock. The flag used to be set inside
+            # the worker, after it had parsed stock_names.csv, so two quick
+            # clicks started two runs and doubled the Millistream requests.
+            with _refresh_status_lock:
+                if status["running"]:
+                    self._json({"error": "already running"})
+                    return
+                status.update({"running": True, "done": 0, "total": 0, "updated": 0,
+                               "failed": 0, "elapsed_s": 0, "message": "Starting…"})
+            threading.Thread(target=job, daemon=True).start()
+            self._json({"started": True})
             return
         if self.path == "/live-run":
             self._json(_start_live_run())
@@ -1977,8 +2281,9 @@ class Handler(BaseHTTPRequestHandler):
                         except (TypeError, ValueError):
                             self._json({"ok": False, "error": "invalid price"}, status=400)
                             return
-                        if price <= 0:
-                            self._json({"ok": False, "error": "price must be > 0"}, status=400)
+                        if not (0 < price < float("inf")):     # also refuses NaN
+                            self._json({"ok": False, "error": "price must be a positive number"},
+                                       status=400)
                             return
                         # Enrich insref/info/source from whichever of the three
                         # signal lists the ticker is in: primary pending signals,
@@ -2036,7 +2341,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
         elif self.path == "/refresh":
-            self._refresh(body.get("path", [""])[0])
+            self._refresh(body.get("path", [""])[0],
+                          auto=body.get("auto", [""])[0] == "1",
+                          wait=body.get("wait", [""])[0] == "1")
         elif self.path == "/refresh-indices":
             _do_refresh_indices()
             self._json({"ok": True, "count": len(MARKET_INDICES)})
@@ -2141,7 +2448,7 @@ class Handler(BaseHTTPRequestHandler):
                       "recheck_max_days": _DEAD_RECHECK_MAX_DAYS},
         })
 
-    def _refresh(self, rel_path):
+    def _refresh(self, rel_path, auto=False, wait=False):
         parts = rel_path.strip("/").split("/")
         if len(parts) != 3:
             self._json({"error": "Invalid path"})
@@ -2158,11 +2465,25 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, AttributeError):
             self._json({"error": "Cannot parse stock folder name"})
             return
-        threading.Thread(
-            target=_do_refresh_one,
-            args=(rel_path, inst_type, currency, stock_dir, insref, name),
-            daemon=True,
-        ).start()
+        if auto:
+            # The page's timer, not a person. When nothing new can have traded,
+            # do not spend a Millistream request on it.
+            import datetime as _dt
+            why = _auto_refresh_skip_reason(_dt.datetime.now(), inst_type, currency)
+            if why:
+                self._json({"ok": True, "skipped": why})
+                return
+        args = (rel_path, inst_type, currency, stock_dir, insref, name)
+        if wait:
+            # The stock page reads the CSV as soon as we answer. Answering before
+            # the fetch had finished meant it always read the file from before
+            # the refresh: every refresh showed the previous cycle's data and
+            # Refresh Now needed two clicks. So for that caller, do it here.
+            self._json({"ok": True, "refreshed": _do_refresh_one(*args)})
+            return
+        # The dashboard and the search page fire this and navigate straight
+        # away. They must not sit on a slow feed, so they keep the thread.
+        threading.Thread(target=_do_refresh_one, args=args, daemon=True).start()
         self._json({"ok": True})
 
     def _save_settings(self, new_settings):
@@ -2646,11 +2967,51 @@ class Handler(BaseHTTPRequestHandler):
                     })
         self._json(results)
 
-    def _recommendations(self, insref):
-        if not insref:
-            self._json({"error": "missing insref"})
-            return
-        self._json(infoScrapper.fetch_recommendations(insref))
+    def _insref_arg(self, parsed):
+        """`insref` from the query string: "" when absent, the digits when
+        valid, and None, after answering 400, for anything else.
+
+        The value goes into a Millistream URL right next to the token.
+        parse_qs has already decoded %26 and %3D, so a caller could append
+        parameters to the upstream request, and a space or control character
+        makes http.client raise InvalidURL, whose message quotes the whole
+        request path. The fetchers returned that message, token and all."""
+        raw = urllib.parse.parse_qs(parsed.query).get("insref", [""])[0].strip()
+        if raw and not (raw.isascii() and raw.isdigit() and len(raw) <= 12):
+            self._json({"error": "bad insref"}, status=400)
+            return None
+        return raw
+
+    def _cross_site(self):
+        """True when a browser sent this request from a page on another origin.
+
+        Every POST here changes state (queue a sell, save settings, start a
+        sweep) and none needs a custom header, so a page on any site the owner
+        has open could send one as a "simple" request, with no preflight and
+        without being on the LAN. Browsers label such a request: Sec-Fetch-Site
+        says cross-site, and Origin (Referer where Origin is absent) names the
+        page that sent it. Our own pages always send an Origin equal to the
+        Host they were loaded from.
+
+        A request carrying none of these headers is curl or a script. That is
+        allowed: the server is LAN-only by design and has no login. Not covered:
+        DNS rebinding, where the attacker's own name resolves to this machine
+        and Origin therefore equals Host; that needs a Host allow-list."""
+        h = self.headers
+        if (h.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
+            return True
+        host = (h.get("Host") or "").strip().lower()
+        for name in ("Origin", "Referer"):
+            val = (h.get(name) or "").strip()
+            if not val:
+                continue
+            if val.lower() == "null":       # sandboxed frame, file:// or data: page
+                return True
+            try:
+                return urllib.parse.urlsplit(val).netloc.lower() != host
+            except ValueError:
+                return True
+        return False
 
     def _ls(self, rel_path):
         target = os.path.normpath(os.path.join(INST_DIR, rel_path)) if rel_path else INST_DIR
@@ -2673,37 +3034,106 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"path": current, "entries": entries, "parent": parent})
 
 
+# How often the scheduler looks at the clock. It used to pick an interval and
+# sleep for all of it in one go (15 minutes in market hours, hours otherwise).
+# Two things went wrong with that:
+#   · The sleep does not advance while the Mac is asleep. A laptop that slept
+#     overnight woke with most of a 4-hour sleep still to run, so the price
+#     files stayed at yesterday afternoon's state until late morning. Since
+#     pat-6 live_patterns refuses such files, which is correct, but then waits.
+#   · The interval was fixed when the sleep began. A sweep that ended at 08:55
+#     (off-hours) slept until 12:55, straight through the market open.
+# The loop now wakes every _AUTO_REFRESH_POLL_S and asks one question: has the
+# interval that applies RIGHT NOW passed since the last sweep ended? Looking at
+# the clock costs nothing; a sweep is still only started when one is due, so
+# the request rate is the configured one. The difference is at most one sweep
+# per wake-up and one at the market open (owner-approved 2026-11-15).
+_AUTO_REFRESH_POLL_S = 30
+# Two polls this far apart mean the process was suspended in between (the Mac
+# slept). The first poll after that only notes it: the network needs a moment,
+# and a catch-up sweep fired into a dead connection would fail on every
+# instrument and then not be retried for a full interval.
+_AUTO_REFRESH_WAKE_GAP_S = 120
+# The running scheduler's own clock (baseline, last_poll), module level so the
+# 'Price sweep' health row can tell a live scheduler from a dead one.
+_AUTO_REFRESH_SCHED = {"baseline": None, "last_poll": None}
+
+
+def _auto_refresh_interval(settings, now):
+    """(seconds, label): how long after one sweep ends the next is due, at
+    local time `now`. Tolerates a hand-edited settings.json: a value that is
+    not a number falls back to the default instead of raising inside the
+    scheduler thread, where an exception used to end scheduled sweeps until the
+    next restart with nothing on screen."""
+    def num(key, default, low):
+        try:
+            v = int(settings.get(key, default))
+        except (TypeError, ValueError):
+            return default
+        # Below the allowed minimum (the Settings page never saves that, a
+        # hand edit can): use the default, never a tighter schedule.
+        return v if v >= low else default
+    if now.weekday() >= 5:          # Saturday=5, Sunday=6
+        minutes, kind = num("auto_refresh_weekend_minutes", 240, 1), "weekend"
+    elif num("market_hours_start", 9, 0) <= now.hour < num("market_hours_end", 17, 0):
+        minutes, kind = num("auto_refresh_market_minutes", 15, 1), "market hours"
+    else:
+        minutes, kind = num("auto_refresh_off_hours_minutes", 60, 1), "off-hours"
+    return minutes * 60, f"{minutes}-min ({kind})"
+
+
+def _auto_refresh_tick(sched, now_wall, now_local):
+    """One look at the clock. Starts a sweep (and blocks until it ends) when
+    one is due; otherwise returns at once. The return value says what happened,
+    for the tests: 'woke', 'disabled', 'not-due', 'busy' or 'sweep'.
+
+    `sched` carries 'baseline' (when this process started: the interval is
+    measured from there until a sweep has finished, because the start-up sweep
+    covers that moment) and 'last_poll'."""
+    woke = now_wall - sched["last_poll"] > _AUTO_REFRESH_WAKE_GAP_S
+    sched["last_poll"] = now_wall
+    if woke:
+        print("[auto-refresh] Back after a pause (Mac asleep?) — checking the schedule on the next poll.")
+        return "woke"
+    settings = _load_settings()
+    if not settings.get("auto_refresh_enabled", True):
+        return "disabled"
+    interval, label = _auto_refresh_interval(settings, now_local)
+    last_end = _refresh_all_status.get("finished_at") or sched["baseline"]
+    if now_wall - last_end < interval:
+        return "not-due"
+    with _refresh_status_lock:
+        if _refresh_all_status["running"]:
+            return "busy"       # its end resets the clock; nothing to add
+        uf = settings.get("update_filter")
+        update_filter = uf if isinstance(uf, dict) else None
+        _refresh_all_status["running"] = True
+        _refresh_all_status["done"]    = 0
+        _refresh_all_status["total"]   = 0
+    late_min = int((now_wall - last_end - interval) // 60)
+    print(f"[auto-refresh] Starting {label} scheduled update"
+          + (f" ({late_min} min overdue)…" if late_min >= 2 else "…"))
+    _do_refresh_all(update_filter)
+    print("[auto-refresh] Scheduled update complete.")
+    return "sweep"
+
+
 def _auto_refresh_loop():
     import datetime as _dt
+    sched = _AUTO_REFRESH_SCHED
+    sched.update(baseline=time.time(), last_poll=time.time())
     while True:
-        settings = _load_settings()
-        if not settings.get("auto_refresh_enabled", True):
-            time.sleep(60)
-            continue
-        now = _dt.datetime.now()
-        if now.weekday() >= 5:          # Saturday=5, Sunday=6
-            interval = settings.get("auto_refresh_weekend_minutes", 240) * 60
-            label    = f"{settings.get('auto_refresh_weekend_minutes', 240)}-min (weekend)"
-        elif settings.get("market_hours_start", 9) <= now.hour < settings.get("market_hours_end", 17):
-            interval = settings.get("auto_refresh_market_minutes", 15) * 60
-            label    = f"{settings.get('auto_refresh_market_minutes', 15)}-min (market hours)"
-        else:
-            interval = settings.get("auto_refresh_off_hours_minutes", 60) * 60
-            label    = f"{settings.get('auto_refresh_off_hours_minutes', 60)}-min (off-hours)"
-        time.sleep(interval)
-        started = False
-        with _refresh_status_lock:
-            if not _refresh_all_status["running"]:
-                uf = settings.get("update_filter")
-                update_filter = uf if isinstance(uf, dict) else None
-                _refresh_all_status["running"] = True
-                _refresh_all_status["done"]    = 0
-                _refresh_all_status["total"]   = 0
-                started = True
-        if started:
-            print(f"[auto-refresh] Starting {label} scheduled update…")
-            _do_refresh_all(update_filter)
-            print("[auto-refresh] Scheduled update complete.")
+        time.sleep(_AUTO_REFRESH_POLL_S)
+        try:
+            if _auto_refresh_tick(sched, time.time(), _dt.datetime.now()) == "sweep":
+                # The sweep ran inside the tick. Restart the poll clock, or a
+                # slow sweep (a VPN makes one take minutes) would read as the
+                # Mac having slept.
+                sched["last_poll"] = time.time()
+        except Exception as e:
+            # Never let the scheduler thread die: it is a daemon thread, so its
+            # death is silent and scheduled sweeps simply stop.
+            print(f"[auto-refresh] scheduler error, will try again: {e!r}")
 
 
 def _startup_refresh():

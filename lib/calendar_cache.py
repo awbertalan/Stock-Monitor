@@ -34,7 +34,9 @@ partial refresh stays stale and the next sweep retries it.
 
 The engines call `has_nearby_event(insref, today, window=7)` which returns
 (blocked: bool, reason: str|None). `reason` is a short human string suitable
-for log lines + UI skip-row display.
+for log lines + UI skip-row display. Live Patterns (from pat-7, 2026-11-19)
+calls `has_event_between(insref, entry_day, exit_by)` instead: only an event
+inside the position's own holding period blocks it.
 """
 
 import json
@@ -277,3 +279,54 @@ def has_nearby_event(insref, today, window_days=WINDOW_DAYS, cache=None):
         return True, f"dividend ex {d}{amt_str} ({sign})"
     period = e.get("period") or "report"
     return True, f"{period} report {d} ({sign})"
+
+
+def has_event_between(insref, start, end, cache=None):
+    """Return (blocked: bool, reason: str|None): is any cached event for
+    `insref` dated within [start, end], both ends included?
+
+    The window is a position's own holding period. Live Patterns uses it from
+    pat-7 (2026-11-19) with start = the entry day and end = the exit-by date
+    it gives the position, so a position is never held THROUGH a report or an
+    ex-dividend date, while a fire that comes after one is allowed.
+    has_nearby_event()'s symmetric +-WINDOW_DAYS test blocked both, and let
+    through events 8-11 calendar days out that still fall inside a 7-session
+    hold. has_nearby_event() is unchanged: Live Signals and Live Cross still
+    use it.
+
+    Fails open like has_nearby_event(): an insref with no cached events is
+    never blocked, and cache_health() is what tells a broken cache apart from
+    a quiet calendar. The reason string has has_nearby_event()'s format, with
+    the distance counted from `start`: "2026-Q3 report 2026-11-25 (+6d)",
+    "dividend ex 2026-11-21 +5.25 SEK (+2d)", "... (today)". When several
+    events fall inside the window, the earliest is named."""
+    if cache is None:
+        cache = load_cache()
+    events = (cache.get("events") or {}).get(str(insref), [])
+    if not events or not isinstance(events, list):
+        return False, None
+    if isinstance(start, datetime):
+        start = start.date()
+    if isinstance(end, datetime):
+        end = end.date()
+    first = None
+    for e in events:
+        if not isinstance(e, dict):
+            continue
+        d = _parse_date(e.get("date"))
+        if d is None or d < start or d > end:
+            continue
+        if first is None or d < first[0]:
+            first = (d, e)
+    if first is None:
+        return False, None
+    d, e = first
+    gap = (d - start).days
+    sign = f"+{gap}d" if gap > 0 else "today"
+    if e.get("type") == 0:
+        amt = e.get("dividend")
+        amt_str = f" {amt:+g} SEK" if isinstance(amt, (int, float)) else ""
+        return True, f"dividend ex {d}{amt_str} ({sign})"
+    period = e.get("period")
+    what = f"{period} report" if period else "report"
+    return True, f"{what} {d} ({sign})"

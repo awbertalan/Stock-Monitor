@@ -131,7 +131,7 @@
     const cash = p.cash || 0;
     const positions = p.positions || {};
     const closed = p.closed_trades || [];
-    const scored = closed.filter(t => t.reason !== 'STALE');
+    const scored = closed.filter(t => t.reason !== 'STALE' && !t.unmanaged);
     const quotes = (p.last_quotes && typeof p.last_quotes === 'object') ? p.last_quotes : {};
     let openVal = 0;
     for (const [tk, pos] of Object.entries(positions)) {
@@ -884,7 +884,7 @@
   // Same scoring as the live pages: realised P&L counts every exit, win rate
   // and average return count non-STALE exits only.
   function record(list) {
-    const scored = list.filter(t => t.reason !== 'STALE');
+    const scored = list.filter(t => t.reason !== 'STALE' && !t.unmanaged);
     const wins = scored.filter(t => (t.pnl_sek || 0) > 0).length;
     return {
       n: scored.length, all: list.length, wins,
@@ -1052,22 +1052,46 @@
       } else {
         lines.push(`<b>Target</b> — limit sell: books exactly ${fmtPx(tp)} once the price reaches it.`);
       }
-      lines.push(`<b>Stop</b> — sells at ${fmtPx(sl)}, or at the market if the price is already below it (never booked more than 4% under the stop).`);
+      lines.push(`<b>Stop</b> — sells at ${fmtPx(sl)}, or at the market if the price is already below it, at most 4% under the stop. If the stock opens below the stop, it sells at that opening price or lower (at most 4% under the open), never at the stop it skipped.`);
       lines.push(`<b>Time</b> — if neither hits first, sold at the market early on ${esc(rec.target_exit_date || '?')}.`);
     } else {
       // A stop is checked on the engine's next look, so a gap down fills
       // under it — the reason losses run past the stop. Say by how much.
       const exitPx = num(rec.exit_price);
+      // sl_fill is stamped by apply_exit_checks from sig-13 on; older trades
+      // have none and keep the generic wording.
+      const gapOpen = (rec.sl_fill && rec.sl_fill.gap) ? num(rec.sl_fill.open) : null;
       const slip = (rec.reason === 'SL' && sl != null && exitPx != null && exitPx < sl - 1e-9)
-        ? ` Filled ${fmtPx(exitPx)}, ${(Math.abs(exitPx / sl - 1) * 100).toFixed(2)}% under the planned stop: the price was already below it when the engine looked.`
+        ? ` Filled ${fmtPx(exitPx)}, ${(Math.abs(exitPx / sl - 1) * 100).toFixed(2)}% under the planned stop: `
+          + (gapOpen != null
+              ? `the stock opened at ${fmtPx(gapOpen)}, below the stop, so the stop price never traded.`
+              : 'the price was already below it when the engine looked.')
         : '';
-      lines.push(`<b>Exit</b> — ${esc(EXIT_TEXT[rec.reason] || rec.reason || 'reason not recorded')}.${slip}`);
+      const nq = rec.no_quote;
+      const noQuote = nq
+        ? ` There had been no quote for ${esc(nq.sessions)} sessions (since ${esc(nq.since)}), so it was booked at the last real price and left out of the win rate.`
+        : '';
+      lines.push(`<b>Exit</b> — ${esc(EXIT_TEXT[rec.reason] || rec.reason || 'reason not recorded')}.${slip}${noQuote}`);
       if (planNote) lines.push(esc(planNote));
     }
     const cost = num(rec.cost_sek) != null ? num(rec.cost_sek) : shares * (entry || 0);
     const fill = fillText(spec.engine, rec);
     lines.push(`<b>Position</b> — ${fmt(shares, 0)} shares · ${fmt(cost, 0)} SEK · bought `
              + esc(tsFull(rec.entry_ts) || rec.entry_date || '?') + (fill ? ` — ${esc(fill)}` : '') + '.');
+    // Broker fees. A closed trade carries fee_sek once the wallet has come
+    // through the server's after-costs view: booked by the engine since
+    // 2026-11-16, estimated for older trades (fee_estimated). An open
+    // position has entry_fee_sek only if it was opened under the cost model.
+    if (!isOpen && num(rec.fee_sek) != null) {
+      const gross = num(rec.gross_pnl_sek);
+      lines.push(`<b>Fees</b> — ${fmt(num(rec.fee_sek), 0)} SEK for the buy and the sell`
+               + (rec.fee_estimated ? ' (estimated: this trade was opened before fees were booked)' : '')
+               + '. The result above is after fees'
+               + (gross != null ? `; before them it was ${sign(gross)} SEK.` : '.'));
+    } else if (isOpen && num(rec.entry_fee_sek) != null) {
+      lines.push(`<b>Fees</b> — ${fmt(num(rec.entry_fee_sek), 0)} SEK paid on the buy; the sell will cost `
+               + 'about the same. The unrealised figure above is before fees.');
+    }
 
     // ── why it was bought ───────────────────────────────────────────────────
     const builder = WHY[spec.engine];

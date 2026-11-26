@@ -455,7 +455,7 @@
       Live Breakout 📈
     </div>
     <p style="font-size:13.5px; color:#444; line-height:1.6; margin:0 0 14px;">
-      A long-hold paper-trading engine, launched <strong>2026-10-26</strong> (<code>brk-1</code>), with its own <strong>1M SEK</strong> wallet in
+      A long-hold paper-trading engine, launched <strong>2026-10-26</strong> (<code>brk-1</code>), with its own wallet (<strong>1M SEK</strong>, topped up to <strong>2M</strong> on 2026-11-25) in
       <code>live_breakout_portfolio.json</code>. The other three engines are 7-day mean-reversion trades; this one buys <em>strength</em> and holds for
       <strong>4–12 weeks</strong>: the strongest fresh 52-week highs among the 150 most-traded Swedish stocks. It runs in the same 3-minute cycle,
       after Live Cross.
@@ -497,7 +497,11 @@
     </div>
     <div class="strategy-rule">
       <span class="rule-label">Stop −15%</span>
-      <span class="rule-val">Live from day one. Wide on purpose: at a 12-week horizon a stock moves ±10% in an ordinary month, and tighter stops (−10%) stopped out a third of all trades for nothing. Like every engine, a stop is never booked more than 4% below the stop price, so a deep overnight gap reads kinder than it was.</span>
+      <span class="rule-val">Live from day one. Wide on purpose: at a 12-week horizon a stock moves ±10% in an ordinary month, and tighter stops (−10%) stopped out a third of all trades for nothing. Like every engine, a stop the stock opens below is booked at that opening price or lower, never at the stop price it skipped.</span>
+    </div>
+    <div class="strategy-rule">
+      <span class="rule-label">Broker fees</span>
+      <span class="rule-val">Every engine pays 0.044% of the order value on each buy and each sell (20 kr on 45,000 kr, about 31 kr on a 70,000 kr position), and every result on the live pages is after those fees. The break-even win rate includes them too. Trades opened before 2026-11-16 were booked without a fee; for those the pages add an estimate when they load and say so, without changing the stored record.</span>
     </div>
     <div class="strategy-rule">
       <span class="rule-label">Time-out 12w</span>
@@ -506,7 +510,7 @@
 
     <div style="font-size:13px; font-weight:bold; color:#1a1f36; margin:18px 0 10px;">Sizing and what is deliberately not applied</div>
     <p style="font-size:13px; color:#444; line-height:1.6; margin:0 0 10px;">
-      <strong>20 equal slots</strong>: each fill targets 1/20 of current equity (~50k), skipped below half a slot. Never two share classes of one company
+      <strong>40 equal slots</strong>: each fill targets 1/40 of current equity (~50k at 2M), skipped below half a slot. It ran 20 slots on 1M until 2026-11-25 (<code>brk-1</code>); the backtest used 20. Never two share classes of one company
       in this wallet, and the shared 5%-of-volume liquidity cap applies. There is <strong>no</strong> Friday rule, event-calendar window or stop-out
       cooldown — the backtest had none. And it is <strong>exempt from the cross-wallet duplicate rule in both directions</strong>: it may hold a
       company another wallet holds, and its 12-week positions never block Signals or Patterns. Read concentration across all four wallets, not per wallet.

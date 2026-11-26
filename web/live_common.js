@@ -48,6 +48,81 @@ function renderHealthBanner(h) {
     `<ul>${bad.map(i => `<li><span class="hb-name">${esc(i.name)}</span> — ${esc(i.detail)}</li>`).join('')}</ul>`;
 }
 
+// ── what the engine could not do, and how fresh this page is ────────────────
+// The engines persist force_sell_blocked (a Sell now waiting for a price),
+// exit_pass (whether the last run checked exits) and, for Patterns,
+// detector_errors, each with a reason. Nothing showed them: a deferred Sell
+// now read 'Sell queued' indefinitely (the standing rule: gates must surface).
+const _ROUTINE_EXIT_SKIPS = [/^no open positions$/, /^pre-open tick/, /^feed still on/, /^no feed probe yet/];
+
+function renderEngineNotices(p) {
+  const warn = [], info = [];
+  for (const b of (Array.isArray(p && p.force_sell_blocked) ? p.force_sell_blocked : [])) {
+    if (b && b.ticker) warn.push(`Sell now for ${esc(b.ticker)} is waiting: ${esc(b.reason || 'no live price')}`
+      + (b.ts ? ` (checked ${esc(fmtTs(b.ts))})` : '') + '. It stays queued.');
+  }
+  const de = p && p.detector_errors;
+  const byPat = de && de.by_pattern && typeof de.by_pattern === 'object' ? de.by_pattern : {};
+  const errs = Object.entries(byPat).map(([name, d]) =>
+    `${esc(name)} failed on ${Number(d && d.count) || 0} name(s), e.g. ${esc(d && d.sample_ticker)}: ${esc(d && d.sample)}`);
+  if (errs.length) warn.push(`Pattern detectors raised errors on the last scan: ${errs.join('; ')}.`);
+  const ep = p && p.exit_pass;
+  if (ep && ep.ran === false && ep.reason) {
+    const routine = _ROUTINE_EXIT_SKIPS.some(re => re.test(String(ep.reason)));
+    if (!routine) warn.push(`Exits were not checked on the last run: ${esc(ep.reason)}.`);
+    else if (ep.reason !== 'no open positions') info.push(`Exits wait: ${esc(ep.reason)}.`);
+  }
+  let el = document.getElementById('engine-notices');
+  if (!warn.length && !info.length) { if (el) el.remove(); return; }
+  if (!el) {
+    const row = document.querySelector('.stat-row');
+    if (!row || !row.parentNode) return;
+    el = document.createElement('div');
+    el.id = 'engine-notices';
+    row.parentNode.insertBefore(el, row);
+  }
+  if (warn.length) {
+    el.className = 'health-banner warn';
+    el.innerHTML = `<div class="hb-title">⚠ The engine could not do everything on its last run</div>`
+      + `<ul>${warn.concat(info).map(i => `<li>${i}</li>`).join('')}</ul>`;
+  } else {
+    el.className = 'section-subtitle';
+    el.innerHTML = info.join(' ');
+  }
+}
+
+// One line saying when the page last got data and how old the engine's own
+// run is. A failed refresh used to leave the previous figures up with only a
+// console message, so a page whose server had stopped looked live.
+let _lastGoodRefresh = null;
+function markRefresh(ok, lastRun) {
+  const now = new Date();
+  if (ok) _lastGoodRefresh = now;
+  let el = document.getElementById('refresh-status');
+  if (!el) {
+    const row = document.querySelector('.stat-row');
+    if (!row || !row.parentNode) return;
+    el = document.createElement('div');
+    el.id = 'refresh-status';
+    row.parentNode.insertBefore(el, row);
+  }
+  const hms = d => d.toTimeString().slice(0, 8);
+  if (ok) {
+    const t = lastRun ? new Date(lastRun) : null;
+    let age = '';
+    if (t && !isNaN(t.getTime())) {
+      const min = Math.max(0, Math.round((now - t) / 60000));
+      age = ` · engine last ran ${min < 1 ? 'under a minute' : min + ' min'} ago`;
+    }
+    el.className = 'section-subtitle';
+    el.textContent = `Page updated ${hms(now)}${age}.`;
+  } else {
+    el.className = 'health-banner warn';
+    el.textContent = `Could not reach the server at ${hms(now)}`
+      + (_lastGoodRefresh ? `; the figures below are from ${hms(_lastGoodRefresh)}.` : '.');
+  }
+}
+
 function refreshHealth() {
   fetch('/live-health')
     .then(r => r.json())
@@ -78,8 +153,58 @@ document.addEventListener('DOMContentLoaded', () => {
 // flattering one. `let`, not `const`, precisely so a page can override it.
 let BREAKEVEN_WR = 0.50;
 
-// |SL| / (TP + |SL|) — the win rate at which expectancy is zero.
-const setBreakeven = (tp, sl) => (BREAKEVEN_WR = Math.abs(sl) / (tp + Math.abs(sl)));
+// ── broker fees ──────────────────────────────────────────────────────────────
+// The wallet endpoints serve every figure after broker fees
+// (lib/engine_common.py costs_view): trades opened since 2026-11-16 are booked
+// that way by the engines, older ones get an estimated fee when the wallet is
+// read. COST_ROUND_TRIP is the buy fee plus the sell fee as a fraction of the
+// position. It stays 0 until a wallet has told the page the rate (applyCosts),
+// so a server that predates the cost model changes nothing here.
+let COST_ROUND_TRIP = 0;
+let _bePair = null;
+
+// (|SL| + fees) / (TP + |SL|) — the win rate at which expectancy is zero: a win
+// pays TP minus the fees and a loss costs |SL| plus them.
+const _beWr = (tp, sl) => (Math.abs(sl) + COST_ROUND_TRIP) / (tp + Math.abs(sl));
+const setBreakeven = (tp, sl) => { _bePair = [tp, sl]; return (BREAKEVEN_WR = _beWr(tp, sl)); };
+
+// One sentence (or two) on what the figures include. '' when the wallet
+// carries no costs block, i.e. the server has not been restarted yet.
+function costsNoteText(c) {
+  const rate = c ? Number(c.rate) : NaN;
+  if (!(rate > 0)) return '';
+  const ratePct = (rate * 100).toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+  let s = `All figures are after broker fees: ${ratePct}% of each order, on the buy and on the sell.`;
+  const est = Number(c.estimated_sek) || 0;
+  if (est > 0) {
+    const n = (Number(c.estimated_trades) || 0) + (Number(c.estimated_open) || 0);
+    s += ` Trades opened before 2026-11-16 were booked without a fee. For those ${n} the fee is `
+       + `estimated, ${fmt(est, 0)} SEK in all, and taken off the cash shown here`
+       + (typeof c.cash_booked === 'number' ? ` (booked cash: ${fmt(c.cash_booked, 0)} SEK).` : '.');
+  }
+  return s;
+}
+
+// Call with the wallet a page just fetched, BEFORE rendering it: sets the fee
+// behind the break-even bar and puts the note under the stat tiles.
+function applyCosts(p) {
+  const c = p && p.costs;
+  const rate = c ? Number(c.rate) : NaN;
+  COST_ROUND_TRIP = (rate > 0 && rate < 0.05) ? 2 * rate : 0;
+  if (_bePair) BREAKEVEN_WR = _beWr(_bePair[0], _bePair[1]);
+  const text = costsNoteText(c);
+  let el = document.getElementById('costs-note');
+  if (!text) { if (el) el.remove(); return; }
+  if (!el) {
+    const row = document.querySelector('.stat-row');
+    if (!row || !row.parentNode) return;
+    el = document.createElement('div');
+    el.id = 'costs-note';
+    el.className = 'section-subtitle';
+    row.parentNode.insertBefore(el, row.nextSibling);
+  }
+  el.textContent = text;
+}
 
 // `breakeven` defaults to the page's CURRENT pair, which is the right bar for a
 // tile about the strategy running today and the wrong one for anything that
@@ -100,7 +225,25 @@ const wrClass = (wr, breakeven = BREAKEVEN_WR) =>
 // date (see STALE_EXIT_GRACE_DAYS in live_signals.py). The cash moved for real
 // so they stay in realised P&L, but their exit price reflects whenever the
 // engine came back rather than any strategy rule — so they must not score.
-const scoredTrades = list => (list || []).filter(t => t.reason !== 'STALE');
+// Also left out: a position sold at its last real price after days without a
+// quote (unmanaged, see NO_QUOTE_FLAG_SESSIONS in live_signals.py).
+const scoredTrades = list => (list || []).filter(t => t.reason !== 'STALE' && !t.unmanaged);
+
+// Held names the engine has had no real quote for, for several sessions
+// (wallet.unquoted_positions). Sell now is unlocked for them whatever the
+// unrealised figure, because the figure is not a market price.
+function unquotedMap(p) {
+  const m = new Map();
+  for (const u of (Array.isArray(p && p.unquoted_positions) ? p.unquoted_positions : [])) {
+    if (u && u.ticker) m.set(u.ticker, u);
+  }
+  return m;
+}
+function noQuoteSellTitle(u) {
+  const n = Number(u.sessions) || 0;
+  return `No quote for ${n} session${n === 1 ? '' : 's'} (last real price ${u.last_price} on ${u.since}). `
+       + 'Sell now books it at that price, marked unmanaged and left out of the win rate.';
+}
 
 // ── cap tier ─────────────────────────────────────────────────────────────────
 // stock_names.csv carries the Stockholm cap tier (large / mid / small cap) in
@@ -256,7 +399,8 @@ function verBreakeven(engine, ver) {
     if (m) {
       const tp = parseFloat(m[1]);
       const sl = Math.abs(parseFloat(m[2]));
-      if (tp + sl > 0) return sl / (tp + sl);
+      // tp and sl are in percent here, COST_ROUND_TRIP is a fraction.
+      if (tp + sl > 0) return (sl + COST_ROUND_TRIP * 100) / (tp + sl);
     }
   }
   return null;

@@ -40,7 +40,7 @@ def fetch_quote(insref):
         raw  = urlopen(url, timeout=8).read().decode("utf-8")
         data = json.loads(raw)
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": env_loader.scrub(e)}
     if not data:
         return {"error": "no data"}
     return data[0]
@@ -61,7 +61,7 @@ def fetch_recommendations(insref):
         raw  = urlopen(url, timeout=8).read().decode("utf-8")
         data = json.loads(raw)
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": env_loader.scrub(e)}
 
     if not data:
         return {"error": "no data"}
@@ -121,7 +121,7 @@ def fetch_orderbook(insref):
         raw  = urlopen(url, timeout=8).read().decode("utf-8")
         data = json.loads(raw)
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": env_loader.scrub(e)}
     if not data:
         return {"error": "no data"}
     d = data[0]
@@ -142,7 +142,11 @@ _LIST_ID_MAP = {
 def fetch_list(insref):
     """
     Fetch canonical market list for a stock.
-    Returns one of: 'large cap', 'mid cap', 'small cap', 'first north', 'spotlight', or ''.
+    Returns one of: 'large cap', 'mid cap', 'small cap', 'first north', 'spotlight',
+    or '' when Millistream answered and the stock is on none of them.
+    Returns None when the request itself failed (network, timeout, HTTP error,
+    unparseable or non-list body), so a caller can tell "has no tier" from
+    "could not ask" and only remember the first.
     Uses list IDs for Stockholm cap tiers; marketplacename for other venues.
     """
     url = (
@@ -152,11 +156,13 @@ def fetch_list(insref):
     try:
         raw  = urlopen(url, timeout=8).read().decode("utf-8")
         data = json.loads(raw)
-        if not data or not isinstance(data, list):
+        if not isinstance(data, list):
+            return None                 # an error payload, not an answer
+        if not data:
             return ""
         d = data[0]
-        list_ids    = set(d.get("list", "").split())
-        marketplace = d.get("marketplacename", "").lower()
+        list_ids    = set((d.get("list") or "").split())
+        marketplace = (d.get("marketplacename") or "").lower()
         for lid, canonical in _LIST_ID_MAP.items():
             if lid in list_ids:
                 return canonical
@@ -165,7 +171,7 @@ def fetch_list(insref):
         if "spotlight" in marketplace:
             return "spotlight"
     except Exception:
-        pass
+        return None
     return ""
 
 
@@ -190,7 +196,7 @@ def fetch_history(insref, startdate=_HISTORY_EPOCH):
     try:
         raw = urlopen(url, timeout=15).read().decode("utf-8")
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": env_loader.scrub(e)}
 
     try:
         start = raw.index("([") + 1
